@@ -1,4 +1,4 @@
--- BloxSentinel Client v0.7.0 | Client-side read-only inventory + signature + behavioral probe detection.
+-- BloxSentinel Client v0.7.1 | Client-side read-only inventory + signature + behavioral probe detection.
 -- Run on experiences you own or are authorized to audit.
 -- Behavioral probe FIRES remotes and MUST only be used on your own/authorized games.
 local Sentinel = {}
@@ -6,7 +6,7 @@ local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 assert(player, "BloxSentinel Client must run in a Roblox client context")
-local VERSION = "0.7.0"
+local VERSION = "0.7.1"
 local LIMIT = 250
 local MAX_SOURCE = 256000
 local running, busy, closed = false, false, false
@@ -24,7 +24,7 @@ local lastRenderedKey=nil
 local probing=false
 local probeResults={}
 
--- === KURAL TABLOSU (genişletilmiş) ===
+-- === KURAL TABLOSU ===
 local rules = {
     {id="DYNAMIC_CODE", pattern="loadstring%s*%(", severity="review", description="Dynamic code evaluation; inspect origin and authorization."},
     {id="ASSET_REQUIRE", pattern="require%s*%(%s*%d+", severity="review", description="External asset module dependency; verify ownership and contents."},
@@ -50,16 +50,39 @@ local rules = {
 }
 
 -- === İMZA TABLOLARI ===
+-- Sadece belirgin/spesifik isimler (kısa genel kelimeler çıkarıldı)
 local KNOWN_BACKDOOR_REMOTE_NAMES = {
-    "backdoor", "c00lkidd", "lalol", "lalolhub", "owner", "adminpanel",
-    "req", "load", "execute", "command", "cmd", "lh",
+    "backdoor", "c00lkidd", "lalol", "lalolhub", "adminpanel",
+    "execute", "loadstring", "exploit",
+}
+
+-- Motorun kendi oluşturduğu / güvenilir dahili klasörler
+local IGNORED_REMOTE_PARENTS = {
+    DefaultChatSystemChatEvents = true,
+    DefaultSoundEvents = true,
+    RobloxReplicatedStorage = true,
+    HDAdminClient = true,
+    __FUNCTION = true,
+}
+
+-- İsimde geçse bile yok sayılacak zararsız motor event'leri
+local IGNORED_REMOTE_NAMES = {
+    AddCharacterLoadedEvent = true,
+    CharacterLoaded = true,
 }
 
 local KNOWN_BACKDOOR_ASSET_IDS = {
     "6666666", "171016405", "1463182045",
 }
 
--- === OBSERVATION ENGINE (mevcut, aynı) ===
+local SAFE_REMOTE_PARENTS = {
+    DefaultChatSystemChatEvents = true,
+    DefaultSoundEvents = true,
+    HDAdminClient = true,
+    RobloxReplicatedStorage = true,
+}
+
+-- === OBSERVATION ENGINE ===
 local function newBehavior(recentLimit,priorityLimit,otherLimit)
     return {
         groups={},counts={added=0,removed=0},
@@ -181,7 +204,7 @@ local function observationRows(engine,limit)
         retainedEvents=#engine.recent,totalEvents=engine.counts.added+engine.counts.removed}
 end
 
--- === BEHAVIOR TESTS (mevcut, aynı) ===
+-- === BEHAVIOR TESTS ===
 local function checkBehavior()
     local tests={}
     local function event(e,action,t,class,name,path,prior)
@@ -279,7 +302,7 @@ local function isRemote(obj)
     return obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("UnreliableRemoteEvent")
 end
 
--- === MASK + ANALYZE (mevcut, aynı) ===
+-- === MASK + ANALYZE ===
 local function mask(source)
     local out={}
     local i,start=1,1
@@ -372,7 +395,7 @@ local function analyzeSource(source)
     return findings,"readable"
 end
 
--- === RULE TESTS (genişletilmiş) ===
+-- === RULE TESTS ===
 local function checkRules()
     local cases={
         {source="  \t\n ",expected=0,status="empty"},
@@ -395,7 +418,7 @@ local function checkRules()
 end
 local ruleTest=checkRules()
 
--- === İMZA KONTROLLERİ (YENİ) ===
+-- === İMZA KONTROLLERİ ===
 local function checkBackdoorSignatures()
     local findings = {}
     local rs = game:GetService("ReplicatedStorage")
@@ -414,15 +437,19 @@ local function checkBackdoorSignatures()
         end
     end
 
-    -- 2. Bilinen backdoor remote isimleri
+    -- 2. Bilinen backdoor remote isimleri (filtreli)
     for _, obj in ipairs(game:GetDescendants()) do
         if isRemote(obj) then
-            local lower = string.lower(obj.Name)
-            for _, known in ipairs(KNOWN_BACKDOOR_REMOTE_NAMES) do
-                if lower == known or string.find(lower, known, 1, true) then
-                    -- "lh" gibi kısa isimlerde yanlış pozitif olabilir; tam eşleşme tercih et
-                    local strong = (lower == known) or (#known >= 4 and string.find(lower, known, 1, true))
-                    if strong then
+            local parentName = obj.Parent and obj.Parent.Name or ""
+            local grandParentName = obj.Parent and obj.Parent.Parent and obj.Parent.Parent.Name or ""
+            local isIgnoredParent = IGNORED_REMOTE_PARENTS[parentName]
+                or IGNORED_REMOTE_PARENTS[grandParentName]
+                or IGNORED_REMOTE_NAMES[obj.Name]
+
+            if not isIgnoredParent then
+                local lower = string.lower(obj.Name)
+                for _, known in ipairs(KNOWN_BACKDOOR_REMOTE_NAMES) do
+                    if lower == known then
                         table.insert(findings, {
                             id = "KNOWN_BACKDOOR_REMOTE_NAME", severity = "review",
                             path = pathOf(obj),
@@ -435,7 +462,7 @@ local function checkBackdoorSignatures()
         end
     end
 
-    -- 3. Bilinen backdoor asset ID'leri (getfenv/require için)
+    -- 3. Bilinen backdoor asset ID'leri
     for _, obj in ipairs(game:GetDescendants()) do
         if obj:IsA("LuaSourceContainer") then
             local ok, src = pcall(function() return obj.Source end)
@@ -476,14 +503,8 @@ local function checkBackdoorSignatures()
     return findings
 end
 
--- === DAVRANIŞSAL PROBE (YENİ) ===
--- Sadece kullanıcı butona basınca çalışır. Kendi/yetkili oyunlarda kullan.
+-- === DAVRANIŞSAL PROBE ===
 local PROBE_PREFIX = "_bs_probe_"
-local SAFE_REMOTE_PARENTS = {
-    DefaultChatSystemChatEvents = true,
-    HDAdminClient = true,
-    RobloxReplicatedStorage = true,
-}
 
 local function probeRemotes()
     local findings = {}
@@ -496,7 +517,6 @@ local function probeRemotes()
             seen[obj] = true
             local parentName = obj.Parent and obj.Parent.Name or ""
             local grandParentName = obj.Parent and obj.Parent.Parent and obj.Parent.Parent.Name or ""
-            -- Bilinen güvenli remote'ları atla
             if SAFE_REMOTE_PARENTS[parentName] or SAFE_REMOTE_PARENTS[grandParentName] then
                 -- atla
             elseif obj.Name == "__FUNCTION" then
@@ -507,22 +527,33 @@ local function probeRemotes()
         end
     end
 
-    -- Her remote'a probe gönder
+    -- Her remote'a 2 farklı payload formatı gönder
     local probed = {}
+    local sent = 0
     for i, remote in ipairs(remotes) do
         if closed then break end
         local marker = PROBE_PREFIX .. i .. "_" .. math.random(100000, 999999)
-        local payload = "a=Instance.new('Model',workspace)a.Name='" .. marker .. "'"
-        local ok = pcall(function()
-            if remote:IsA("RemoteEvent") then
-                remote:FireServer(payload)
-            elseif remote:IsA("RemoteFunction") then
-                task.spawn(function()
-                    pcall(function() remote:InvokeServer(payload) end)
-                end)
+        local payloads = {
+            "a=Instance.new('Model',workspace)a.Name='" .. marker .. "'",
+            "local _m=Instance.new('Model');_m.Name='" .. marker .. "';_m.Parent=workspace",
+        }
+        local fired = false
+        for _, payload in ipairs(payloads) do
+            local ok = pcall(function()
+                if remote:IsA("RemoteEvent") then
+                    remote:FireServer(payload)
+                elseif remote:IsA("RemoteFunction") then
+                    task.spawn(function()
+                        pcall(function() remote:InvokeServer(payload) end)
+                    end)
+                end
+            end)
+            if ok then
+                sent = sent + 1
+                fired = true
             end
-        end)
-        if ok then
+        end
+        if fired then
             probed[marker] = remote
         end
         if i % 5 == 0 then
@@ -531,27 +562,51 @@ local function probeRemotes()
         end
     end
 
-    -- Sonuçların gelmesini bekle
-    task.wait(2)
+    -- Marker'lar için 6 saniye boyunca poll et (12 x 0.5s)
+    local found = {}
+    for iteration = 1, 12 do
+        if closed then break end
+        task.wait(0.5)
+        for marker, _ in pairs(probed) do
+            if not found[marker] then
+                local f = workspace:FindFirstChild(marker, true)
+                if f then
+                    found[marker] = f
+                end
+            end
+        end
+    end
 
-    -- Workspace'te marker var mı?
-    for marker, remote in pairs(probed) do
-        local found = workspace:FindFirstChild(marker, true)
-        if found then
-            pcall(function() found:Destroy() end)
+    -- Bulunan marker'lardan finding oluştur
+    for marker, f in pairs(found) do
+        local remote = probed[marker]
+        if remote then
+            pcall(function() f:Destroy() end)
+            local rpath = "unknown"
+            pcall(function() rpath = pathOf(remote) end)
             table.insert(findings, {
                 id = "BEHAVIORAL_BACKDOOR", severity = "critical",
-                path = pathOf(remote),
+                path = rpath,
                 reason = "CONFIRMED: Remote executed arbitrary Lua code. This is a backdoor.",
             })
             probeResults[remote] = true
         end
     end
 
-    return findings
+    -- Diagnostics döndür
+    return findings, {
+        totalRemotes = #remotes,
+        sentPayloads = sent,
+        markersTracked = (function()
+            local n = 0
+            for _ in pairs(probed) do n = n + 1 end
+            return n
+        end)(),
+        markersFound = #findings,
+    }
 end
 
--- === INSPECT (mevcut, aynı) ===
+-- === INSPECT ===
 local function excluded(obj)
     return gui and (obj == gui or obj:IsDescendantOf(gui))
 end
@@ -624,7 +679,7 @@ local function recount()
     end
 end
 
--- === RECORDS / SNAPSHOT / BASELINE (mevcut, aynı) ===
+-- === RECORDS / SNAPSHOT / BASELINE ===
 local function orderedRecords()
     local result = {}
     for _, record in pairs(records) do table.insert(result, record) end
@@ -670,7 +725,6 @@ local function refreshRecords()
     end
 end
 
--- === BASELINE (mevcut, aynı — kısaltıldı ama tam) ===
 local BASELINE_FORMAT="BloxSentinel-reference-1"
 local BASELINE_MAX_ROWS=120000
 local BASELINE_MAX_BYTES=14000000
@@ -865,7 +919,7 @@ local function compareSnapshot()
     return result
 end
 
--- === RAPOR (genişletilmiş) ===
+-- === RAPOR ===
 local function makeReport()
     recount()
     local report = {
@@ -909,7 +963,7 @@ local function makeReport()
     return HttpService:JSONEncode(report)
 end
 
--- === UI (mevcut + yeni buton) ===
+-- === UI ===
 local function create(class, parent, props)
     local value = Instance.new(class)
     for k,v in pairs(props or {}) do value[k] = v end
@@ -1024,7 +1078,6 @@ local function render(force)
         footer.Text=string.format("%d/%d shown | %d repeating paths | %d script groups | %d remote groups | %d ungrouped events",
             shown,matched,summary.repeatedGroups,summary.scriptGroups,summary.remoteGroups,summary.ungroupedEvents)
     elseif filterMode=="Backdoors" then
-        -- Sadece critical / backdoor bulguları
         local selected={}
         for _,record in pairs(records) do
             local isBackdoor = record.kind == "backdoor"
@@ -1233,7 +1286,6 @@ local function watch()
     end))
 end
 
--- === SCAN (genişletilmiş: imza kontrolleri eklendi) ===
 local function addSignatureFinding(f)
     local key = "__sig_" .. f.id .. "_" .. (f.path or "unknown")
     if records[key] then return end
@@ -1281,7 +1333,6 @@ local function scan()
         end
     end
 
-    -- YENİ: İmza kontrollerini çalıştır
     if status then status.Text = "Running signature checks..." end
     local okSig, sigFindings = pcall(checkBackdoorSignatures)
     if okSig and sigFindings then
@@ -1297,14 +1348,14 @@ local function scan()
     render(true)
 end
 
--- === BEHAVIORAL PROBE BAŞLATMA (YENİ) ===
+-- === PROBE BAŞLATMA ===
 local function runProbe()
     if probing or closed or busy then return end
     probing = true
     disconnectAll()
     if status then status.Text = "Starting behavioral probe..." end
     task.spawn(function()
-        local ok, findings = pcall(probeRemotes)
+        local ok, findings, diag = pcall(probeRemotes)
         probing = false
         if ok and findings then
             local added = 0
@@ -1325,19 +1376,28 @@ local function runProbe()
                     added += 1
                 end
             end
-            stats.backdoors += 0 -- zaten yukarıda sayıldı
+            local diagText = ""
+            if diag then
+                diagText = string.format(
+                    " | Probed: %d remotes, %d payloads sent, %d markers tracked, %d found",
+                    diag.totalRemotes, diag.sentPayloads, diag.markersTracked, diag.markersFound
+                )
+            end
             if status then
-                status.Text = string.format("Probe tamamlandı. %d backdoor bulundu.", added)
+                status.Text = string.format("Probe tamamlandi. %d backdoor bulundu.%s", added, diagText)
+            end
+            if added > 0 then
+                filterMode = "Backdoors"
             end
         else
-            if status then status.Text = "Probe sırasında hata: " .. tostring(findings) end
+            if status then status.Text = "Probe sirasinda hata: " .. tostring(findings) end
         end
         watch()
         render(true)
     end)
 end
 
--- === API (mevcut + probe) ===
+-- === API ===
 function Sentinel.Report()
     if closed then return nil,"Scanner closed" end
     if busy then return nil,"Wait for scan to finish" end
@@ -1479,7 +1539,6 @@ if playerGui then
             status.Text = "Probe already running..."
             return
         end
-        -- Onay penceresi
         local confirmGui = create("ScreenGui", playerGui, {Name="ConfirmProbe", ResetOnSpawn=false, DisplayOrder=200})
         local cframe = create("Frame", confirmGui, {AnchorPoint=Vector2.new(0.5,0.5), Position=UDim2.fromScale(0.5,0.5), Size=UDim2.fromOffset(400,180), BackgroundColor3=Color3.fromRGB(20,31,46)})
         corner(cframe, 10)
