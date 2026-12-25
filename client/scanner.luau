@@ -1,11 +1,11 @@
--- BloxSentinel Client v0.2.0 | Client-side, read-only security inventory.
+-- BloxSentinel Client v0.3.0 | Client-side, read-only security inventory.
 -- Run on experiences you own or are authorized to audit. No remote invocations.
 local Sentinel = {}
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 assert(player, "BloxSentinel Client must run in a Roblox client context")
-local VERSION = "0.2.0"
+local VERSION = "0.3.0"
 local LIMIT = 500
 local MAX_SOURCE = 256000
 local running, busy, closed = false, false, false
@@ -195,7 +195,8 @@ local function makeReport()
         timestampUTC=os.date("!%Y-%m-%dT%H:%M:%SZ"),
         placeId=game.PlaceId, gameId=game.GameId,
         scope="client-visible instances only",
-        confirmation="No server vulnerability or backdoor is confirmed by this report.",
+        confirmation="UNKNOWN: server source is not assessed by this tool.",
+        findingInterpretation=stats.readable==0 and "No source was readable; zero findings is unassessed." or "Only accessible source was analyzed; lexical signals need developer verification.",
         limitations={"Server-only descendants and handlers are not accessible.", "Source checks are lexical heuristics, not a full parser; false positives and negatives are possible.", "Names and paths may be duplicated; current paths are recorded at inspection.", "No remotes were invoked."},
         counts=table.clone(stats), inventory=orderedRecords(),
         coverage={
@@ -272,9 +273,19 @@ local function render()
     end
     if matched==0 then
         local row=create("Frame",list,{Size=UDim2.new(1,-9,0,60),BackgroundTransparency=1})
-        label(row,{Text="No matching items. This is not proof that the experience is safe.",Size=UDim2.fromScale(1,1),TextWrapped=true})
+        local emptyMessage="No matching items for the selected filter."
+        if filterMode==1 and findings==0 then
+            if stats.readable==0 then
+                emptyMessage="No source could be analyzed. Backdoor status: UNKNOWN. Switch to Unreadable or use the Studio scanner."
+            elseif stats.skipped>0 or stats.truncated>0 then
+                emptyMessage="No lexical matches in readable source. Coverage is incomplete; backdoor status remains UNKNOWN."
+            else
+                emptyMessage="No lexical matches in visible source. Server-side source remains unavailable; this does not establish safety."
+            end
+        end
+        label(row,{Text=emptyMessage,Size=UDim2.fromScale(1,1),TextWrapped=true})
     end
-    status.Text=string.format("%s | %d objects* | %d remotes | %d scripts (%d unreadable) | %d signals | %d/%d shown",busy and "Scanning" or (running and "Watching" or "Ready"),stats.objects,stats.remotes,stats.scripts,stats.skipped,findings,shown,matched)
+    status.Text=string.format("%s | %d objects | %d remotes | %d/%d script sources readable | %d unreadable | %d partial\n%d signals | %d/%d shown | Server coverage unavailable",busy and "Scanning" or (running and "Watching" or "Ready"),stats.objects,stats.remotes,stats.readable,stats.scripts,stats.skipped,stats.truncated,findings,shown,matched)
 end
 
 local refreshPending=false
@@ -394,7 +405,7 @@ if playerGui then
     local panel=create("Frame",gui,{AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromScale(0.84,0.78),BackgroundColor3=Color3.fromRGB(14,21,34)})
     corner(panel,12)
     create("UISizeConstraint",panel,{MaxSize=Vector2.new(800,620)})
-    label(panel,{Text="BloxSentinel / CLIENT v0.2.0",Position=UDim2.fromOffset(16,12),Size=UDim2.new(1,-32,0,26),TextSize=20,Font=Enum.Font.GothamBold})
+    label(panel,{Text="BloxSentinel / CLIENT v0.3.0",Position=UDim2.fromOffset(16,12),Size=UDim2.new(1,-32,0,26),TextSize=20,Font=Enum.Font.GothamBold})
     label(panel,{Text="Client-visible inventory | Server findings require verification",Position=UDim2.fromOffset(16,40),Size=UDim2.new(1,-32,0,20),TextSize=12,TextColor3=Color3.fromRGB(150,167,192),TextTruncate=Enum.TextTruncate.AtEnd})
     local controls=create("Frame",panel,{Position=UDim2.fromOffset(16,67),Size=UDim2.new(1,-32,0,34),BackgroundTransparency=1})
     local rescan=button(controls,"Rescan",0,0.18)
@@ -402,11 +413,11 @@ if playerGui then
     local capture=button(controls,"Baseline",0.43,0.21)
     local export=button(controls,"JSON",0.64,0.19)
     local close=button(controls,"Close",0.83,0.17)
-    search=create("TextBox",panel,{Position=UDim2.fromOffset(16,112),Size=UDim2.new(1,-32,0,32),PlaceholderText="Filter path or class...",Text="",ClearTextOnFocus=false,BackgroundColor3=Color3.fromRGB(29,41,59),TextColor3=Color3.fromRGB(235,242,255),PlaceholderColor3=Color3.fromRGB(156,170,191),Font=Enum.Font.Gotham,TextSize=13})
+    search=create("TextBox",panel,{Position=UDim2.fromOffset(16,112),Size=UDim2.new(1,-32,0,32),PlaceholderText="Filter path, class or rule...",Text="",ClearTextOnFocus=false,BackgroundColor3=Color3.fromRGB(29,41,59),TextColor3=Color3.fromRGB(235,242,255),PlaceholderColor3=Color3.fromRGB(156,170,191),Font=Enum.Font.Gotham,TextSize=13})
     corner(search,6)
-    status=label(panel,{Text="Preparing scan...",Position=UDim2.fromOffset(16,151),Size=UDim2.new(1,-32,0,39),TextSize=11,TextWrapped=true,TextColor3=Color3.fromRGB(151,199,240)})
+    status=label(panel,{Text="Preparing scan...",Position=UDim2.fromOffset(16,151),Size=UDim2.new(1,-32,0,43),TextSize=11,TextWrapped=true,TextColor3=Color3.fromRGB(151,199,240)})
     label(panel,{Text="*Object count reflects snapshot + observed changes. Rescan to refresh.",Position=UDim2.new(0,16,1,-25),Size=UDim2.new(1,-32,0,18),TextSize=10,TextColor3=Color3.fromRGB(150,167,192),TextTruncate=Enum.TextTruncate.AtEnd})
-    list=create("ScrollingFrame",panel,{Position=UDim2.fromOffset(16,195),Size=UDim2.new(1,-32,1,-228),BackgroundTransparency=1,BorderSizePixel=0,CanvasSize=UDim2.fromOffset(0,0),AutomaticCanvasSize=Enum.AutomaticSize.Y,ScrollBarThickness=5})
+    list=create("ScrollingFrame",panel,{Position=UDim2.fromOffset(16,199),Size=UDim2.new(1,-32,1,-232),BackgroundTransparency=1,BorderSizePixel=0,CanvasSize=UDim2.fromOffset(0,0),AutomaticCanvasSize=Enum.AutomaticSize.Y,ScrollBarThickness=5})
     create("UIListLayout",list,{Padding=UDim.new(0,6),SortOrder=Enum.SortOrder.LayoutOrder})
     rescan.Activated:Connect(Sentinel.Rescan)
     filterButton.Activated:Connect(function()
