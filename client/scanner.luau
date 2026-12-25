@@ -1,27 +1,34 @@
--- BloxSentinel Client v0.1.0 | Client-side, read-only security inventory.
+-- BloxSentinel Client v0.2.0 | Client-side, read-only security inventory.
 -- Run on experiences you own or are authorized to audit. No remote invocations.
 local Sentinel = {}
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 assert(player, "BloxSentinel Client must run in a Roblox client context")
-local VERSION = "0.1.0"
+local VERSION = "0.2.0"
 local LIMIT = 500
 local MAX_SOURCE = 256000
 local running, busy, closed = false, false, false
 local records, connections, knownObjects = {}, {}, {}
 local stats = {objects = 0, remotes = 0, scripts = 0, readable = 0, skipped = 0, truncated = 0, errors = 0}
 local lastReport = ""
+local baseline = nil
+local baselineTime = nil
 local gui, list, status, search, filterButton
 local filterMode = 2
-local filters = {"Findings", "Remotes", "All"}
+local filters = {"Findings", "Remotes", "Scripts", "Unreadable", "All"}
 local rules = {
     {id="DYNAMIC_CODE", pattern="loadstring%s*%(", severity="review", description="Dynamic code evaluation; inspect origin and authorization."},
     {id="ASSET_REQUIRE", pattern="require%s*%(%s*%d+", severity="review", description="External asset module dependency; verify ownership and contents."},
     {id="HTTP_REQUEST", pattern=":%s*getasync%s*%(", severity="info", description="HTTP read; verify endpoint and usage."},
     {id="HTTP_REQUEST", pattern=":%s*requestasync%s*%(", severity="info", description="HTTP request; verify endpoint and usage."},
     {id="HTTP_POST", pattern=":%s*postasync%s*%(", severity="info", description="HTTP submission; verify destination and data."},
-    {id="ENCODING", pattern="string%.char%s*%(", severity="info", description="Character construction; may be normal encoding or obfuscation."},
+    {id="ENCODING", pattern="string%s*%.%s*char%s*%(", severity="info", description="Character construction; may be normal encoding or obfuscation."},
+    {id="ENVIRONMENT_ACCESS", pattern="getfenv%s*%(", severity="info", description="Dynamic environment access; review its purpose."},
+    {id="ENVIRONMENT_CHANGE", pattern="setfenv%s*%(", severity="review", description="Dynamic environment modification; review its purpose."},
+    {id="ASSET_INSERTION", pattern=":%s*loadasset%s*%(", severity="review", description="Dynamic asset loading; review asset origin."},
+    {id="SHARED_STATE", pattern="_g%s*%[", severity="info", description="Global table access; review shared state dependencies."},
+    {id="HTTP_JSON_DECODE", pattern=":%s*jsondecode%s*%(", severity="info", description="External or serialized data parsing; inspect trust boundaries if relevant."},
     {id="SERVER_HANDLER", pattern="%.onserverevent%s*:%s*connect%s*%(", severity="review", description="Server event handler reference; developer should verify server-side validation."},
     {id="SERVER_CALLBACK", pattern="%.onserverinvoke%s*=", severity="review", description="Server callback reference; developer should verify server-side validation."},
 }
@@ -116,11 +123,69 @@ local function orderedRecords()
     local result = {}
     for _, record in pairs(records) do table.insert(result, record) end
     table.sort(result, function(a,b)
+        local function priority(record)
+            for _, finding in ipairs(record.findings) do
+                if finding.severity == "review" then return 2 end
+            end
+            return #record.findings > 0 and 1 or 0
+        end
+        local ap,bp=priority(a),priority(b)
+        if ap ~= bp then return ap > bp end
         if #a.findings ~= #b.findings then return #a.findings > #b.findings end
         if a.path ~= b.path then return a.path < b.path end
         return a.class < b.class
     end)
     return result
+end
+
+local function refreshRecords()
+    for obj,record in pairs(records) do
+        if obj:IsDescendantOf(game) then
+            record.name=obj.Name
+            record.path=pathOf(obj)
+        else
+            records[obj]=nil
+        end
+    end
+end
+
+local function snapshot()
+    local result={}
+    for _,record in pairs(records) do
+        local key=record.class .. "\0" .. record.path
+        local row=result[key]
+        if row then
+            row.count += 1
+        else
+            result[key]={class=record.class, path=record.path, kind=record.kind, count=1}
+        end
+    end
+    return result
+end
+
+local function compareSnapshot()
+    if not baseline then return nil end
+    local current=snapshot()
+    local added,removed={},{}
+    for key,row in pairs(current) do
+        local delta=row.count-(baseline[key] and baseline[key].count or 0)
+        if delta>0 then table.insert(added,{class=row.class,path=row.path,kind=row.kind,count=delta}) end
+    end
+    for key,row in pairs(baseline) do
+        local delta=row.count-(current[key] and current[key].count or 0)
+        if delta>0 then table.insert(removed,{class=row.class,path=row.path,kind=row.kind,count=delta}) end
+    end
+    local function sortRows(a,b)
+        if a.path ~= b.path then return a.path < b.path end
+        return a.class < b.class
+    end
+    table.sort(added,sortRows)
+    table.sort(removed,sortRows)
+    return {
+        capturedAtUTC=baselineTime,
+        added=added,removed=removed,
+        note="Path and class comparison of client-visible remotes and scripts. Renames or replication changes may appear as removal/addition. No causal attribution."
+    }
 end
 
 local function makeReport()
@@ -132,7 +197,14 @@ local function makeReport()
         scope="client-visible instances only",
         confirmation="No server vulnerability or backdoor is confirmed by this report.",
         limitations={"Server-only descendants and handlers are not accessible.", "Source checks are lexical heuristics, not a full parser; false positives and negatives are possible.", "Names and paths may be duplicated; current paths are recorded at inspection.", "No remotes were invoked."},
-        counts=table.clone(stats), inventory=orderedRecords()
+        counts=table.clone(stats), inventory=orderedRecords(),
+        coverage={
+            completeClientSource=stats.readable-stats.truncated,
+            partialClientSource=stats.truncated,
+            inaccessibleClientSource=stats.skipped,
+            serverCoverage="not available"
+        },
+        baselineComparison=compareSnapshot()
     }
     return HttpService:JSONEncode(report)
 end
@@ -159,6 +231,7 @@ end
 
 local function render()
     if closed or not list then return end
+    refreshRecords()
     recount()
     for _, child in ipairs(list:GetChildren()) do
         if child:IsA("Frame") then child:Destroy() end
@@ -168,8 +241,17 @@ local function render()
     local findings = 0
     for _, record in ipairs(orderedRecords()) do
         findings += #record.findings
-        local visible=filterMode==3 or (filterMode==2 and record.kind=="remote") or (filterMode==1 and #record.findings>0)
-        local hay=string.lower(record.path.." "..record.class.." "..record.sourceStatus)
+        local visible=filterMode==5
+            or (filterMode==2 and record.kind=="remote")
+            or (filterMode==1 and #record.findings>0)
+            or (filterMode==3 and record.kind=="script")
+            or (filterMode==4 and record.sourceStatus=="unavailable")
+        local words={record.path,record.class,record.sourceStatus}
+        for _,finding in ipairs(record.findings) do
+            table.insert(words,finding.id)
+            table.insert(words,finding.severity)
+        end
+        local hay=string.lower(table.concat(words," "))
         if visible and (query=="" or string.find(hay,query,1,true)) then
             matched += 1
             if shown < LIMIT then
@@ -182,7 +264,7 @@ local function render()
                 local detail=record.note or record.sourceStatus
                 if #record.findings>0 then
                     local f=record.findings[1]
-                    detail=string.format("%s | line %d | %s (+%d more)",f.id,f.line,f.reason,#record.findings-1)
+                    detail=string.format("%s | %s | line %d | %s (+%d more)",string.upper(f.severity),f.id,f.line,f.reason,#record.findings-1)
                 end
                 label(row,{Text=detail,Position=UDim2.fromOffset(10,44),Size=UDim2.new(1,-20,0,28),TextWrapped=true,TextSize=11,TextColor3=Color3.fromRGB(179,192,210),TextYAlignment=Enum.TextYAlignment.Top})
             end
@@ -276,19 +358,19 @@ end
 function Sentinel.Report()
     if closed then return nil,"Scanner closed" end
     if busy then return nil,"Wait for scan to finish" end
-    -- Refresh recorded paths for instances that moved or were renamed.
-    for obj,record in pairs(records) do
-        if obj:IsDescendantOf(game) then
-            record.name=obj.Name
-            record.path=pathOf(obj)
-        else
-            records[obj]=nil
-        end
-    end
+    refreshRecords()
     local ok,result=pcall(makeReport)
     if not ok then return nil,tostring(result) end
     lastReport=result
     return result
+end
+function Sentinel.CaptureBaseline()
+    if closed then return nil,"Scanner closed" end
+    if busy then return nil,"Wait for scan to finish" end
+    refreshRecords()
+    baseline=snapshot()
+    baselineTime=os.date("!%Y-%m-%dT%H:%M:%SZ")
+    return true
 end
 function Sentinel.Rescan()
     task.spawn(scan)
@@ -299,6 +381,8 @@ function Sentinel.Close()
     if gui then gui:Destroy() end
     table.clear(records)
     table.clear(knownObjects)
+    baseline=nil
+    baselineTime=nil
 end
 function Sentinel.GetLastReport()
     return lastReport
@@ -310,13 +394,14 @@ if playerGui then
     local panel=create("Frame",gui,{AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromScale(0.84,0.78),BackgroundColor3=Color3.fromRGB(14,21,34)})
     corner(panel,12)
     create("UISizeConstraint",panel,{MaxSize=Vector2.new(800,620)})
-    label(panel,{Text="BloxSentinel  /  CLIENT",Position=UDim2.fromOffset(16,12),Size=UDim2.new(1,-32,0,26),TextSize=20,Font=Enum.Font.GothamBold})
-    label(panel,{Text="Read-only client inventory  •  Not a server backdoor verdict",Position=UDim2.fromOffset(16,40),Size=UDim2.new(1,-32,0,20),TextSize=12,TextColor3=Color3.fromRGB(150,167,192),TextTruncate=Enum.TextTruncate.AtEnd})
+    label(panel,{Text="BloxSentinel / CLIENT v0.2.0",Position=UDim2.fromOffset(16,12),Size=UDim2.new(1,-32,0,26),TextSize=20,Font=Enum.Font.GothamBold})
+    label(panel,{Text="Client-visible inventory | Server findings require verification",Position=UDim2.fromOffset(16,40),Size=UDim2.new(1,-32,0,20),TextSize=12,TextColor3=Color3.fromRGB(150,167,192),TextTruncate=Enum.TextTruncate.AtEnd})
     local controls=create("Frame",panel,{Position=UDim2.fromOffset(16,67),Size=UDim2.new(1,-32,0,34),BackgroundTransparency=1})
-    local rescan=button(controls,"Rescan",0,0.24)
-    filterButton=button(controls,"Remotes",0.24,0.26)
-    local export=button(controls,"JSON report",0.5,0.3)
-    local close=button(controls,"Close",0.8,0.2)
+    local rescan=button(controls,"Rescan",0,0.18)
+    filterButton=button(controls,"Remotes",0.18,0.25)
+    local capture=button(controls,"Baseline",0.43,0.21)
+    local export=button(controls,"JSON",0.64,0.19)
+    local close=button(controls,"Close",0.83,0.17)
     search=create("TextBox",panel,{Position=UDim2.fromOffset(16,112),Size=UDim2.new(1,-32,0,32),PlaceholderText="Filter path or class...",Text="",ClearTextOnFocus=false,BackgroundColor3=Color3.fromRGB(29,41,59),TextColor3=Color3.fromRGB(235,242,255),PlaceholderColor3=Color3.fromRGB(156,170,191),Font=Enum.Font.Gotham,TextSize=13})
     corner(search,6)
     status=label(panel,{Text="Preparing scan...",Position=UDim2.fromOffset(16,151),Size=UDim2.new(1,-32,0,39),TextSize=11,TextWrapped=true,TextColor3=Color3.fromRGB(151,199,240)})
@@ -331,6 +416,10 @@ if playerGui then
     end)
     search:GetPropertyChangedSignal("Text"):Connect(scheduleRender)
     close.Activated:Connect(Sentinel.Close)
+    capture.Activated:Connect(function()
+        local ok,err=Sentinel.CaptureBaseline()
+        status.Text=ok and "Baseline saved in memory. Rescan, then export JSON to compare." or err
+    end)
     export.Activated:Connect(function()
         local report,err=Sentinel.Report()
         if not report then status.Text=err; return end
