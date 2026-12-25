@@ -1,17 +1,21 @@
--- BloxSentinel Client v0.4.0 | Client-side, read-only security inventory.
+-- BloxSentinel Client v0.4.1 | Client-side, read-only security inventory.
 -- Run on experiences you own or are authorized to audit. No remote invocations.
 local Sentinel = {}
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 assert(player, "BloxSentinel Client must run in a Roblox client context")
-local VERSION = "0.4.0"
+local VERSION = "0.4.1"
 local LIMIT = 500
 local MAX_SOURCE = 256000
 local running, busy, closed = false, false, false
 local records, connections, knownObjects = {}, {}, {}
 local stats = {objects=0, remotes=0, scripts=0, readable=0, skipped=0, empty=0, noTokens=0, truncated=0, sourceBytes=0, analyzedBytes=0, errors=0}
 local lastReport = ""
+local changes={}
+local changeCounts={added=0,removed=0}
+local CHANGE_LIMIT=40
+local watchStarted=os.clock()
 local baseline = nil
 local baselineTime = nil
 local gui, list, status, search, filterButton
@@ -405,7 +409,7 @@ local function render()
         end
         label(row,{Text=emptyMessage,Size=UDim2.fromScale(1,1),TextWrapped=true})
     end
-    status.Text=string.format("%s | %d remotes | %d/%d scripts with code | %d empty | %d no tokens | %d denied\nAnalyzed %d bytes | Rules %d/%d | %d signals | %d errors | %d/%d shown",busy and "Scanning" or (running and "Watching" or "Ready"),stats.remotes,stats.readable,stats.scripts,stats.empty,stats.noTokens,stats.skipped,stats.analyzedBytes,ruleTest.passed,ruleTest.total,findings,stats.errors,shown,matched)
+    status.Text=string.format("%s | %d objects | %d remotes | %d/%d code | %d empty | %d no tokens | %d denied\n%d bytes | Rules %d/%d | %d signals | %d errors | +%d / -%d changes",busy and "Scanning" or (running and "Watching" or "Ready"),stats.objects,stats.remotes,stats.readable,stats.scripts,stats.empty,stats.noTokens,stats.skipped,stats.analyzedBytes,ruleTest.passed,ruleTest.total,findings,stats.errors,changeCounts.added,changeCounts.removed)
 end
 
 local refreshPending=false
@@ -430,24 +434,47 @@ local function disconnectAll()
     table.clear(connections)
     running=false
 end
+-- Bounded local change audit. No values, source, network traffic, or remote calls.
+local function noteChange(action,obj,prior)
+    if busy or closed then return end
+    changeCounts[action]+=1
+    local observedPath
+    if action=="removed" and type(prior)=="string" then
+        observedPath=prior
+    elseif obj:IsDescendantOf(game) then
+        observedPath=pathOf(obj)
+    end
+    local entry={
+        event=action,
+        secondsSinceWatch=math.floor((os.clock()-watchStarted)*1000)/1000,
+        class=obj.ClassName,
+        name=obj.Name,
+        path=observedPath,
+        pathUnavailable=observedPath==nil
+    }
+    table.insert(changes,entry)
+    if #changes>CHANGE_LIMIT then table.remove(changes,1) end
+end
+
 local function watch()
     if running or closed then return end
     running=true
     table.insert(connections,game.DescendantAdded:Connect(function(obj)
-        if closed or excluded(obj) then return end
-        if not knownObjects[obj] then
-            knownObjects[obj]=true
-            stats.objects += 1
-        end
+        if closed or excluded(obj) or not obj:IsDescendantOf(game) then return end
+        if knownObjects[obj] then return end
+        knownObjects[obj]=pathOf(obj)
+        stats.objects+=1
+        noteChange("added",obj)
         inspectSafe(obj)
         scheduleRender()
     end))
     table.insert(connections,game.DescendantRemoving:Connect(function(obj)
         if closed or excluded(obj) then return end
-        if knownObjects[obj] then
-            knownObjects[obj]=nil
-            stats.objects=math.max(0,stats.objects-1)
-        end
+        local prior=knownObjects[obj]
+        if not prior then return end
+        noteChange("removed",obj,prior)
+        knownObjects[obj]=nil
+        stats.objects=math.max(0,stats.objects-1)
         records[obj]=nil
         scheduleRender()
     end))
@@ -482,6 +509,9 @@ local function scan()
         end
     end
     busy=false
+    table.clear(changes)
+    changeCounts={added=0,removed=0}
+    watchStarted=os.clock()
     watch()
     render()
 end
@@ -512,6 +542,7 @@ function Sentinel.Close()
     if gui then gui:Destroy() end
     table.clear(records)
     table.clear(knownObjects)
+    table.clear(changes)
     baseline=nil
     baselineTime=nil
 end
@@ -519,7 +550,11 @@ function Sentinel.Diagnostics()
     if closed then return nil,"Scanner closed" end
     if busy then return nil,"Wait for scan to finish" end
     recount()
-    return HttpService:JSONEncode({version=VERSION,counts=table.clone(stats),ruleTest=ruleTest,serverCoverage="unavailable"})
+    return HttpService:JSONEncode({
+        version=VERSION,counts=table.clone(stats),ruleTest=ruleTest,serverCoverage="unavailable",
+        objectChanges={counts=table.clone(changeCounts),recent=table.clone(changes),limit=CHANGE_LIMIT,
+            explanation="Client-observed membership changes since last scan. Normal gameplay, streaming and UI can cause changes. Removed paths may reflect the last observed addition; unavailable paths are flagged."}
+    })
 end
 function Sentinel.GetLastReport()
     return lastReport
@@ -531,7 +566,7 @@ if playerGui then
     local panel=create("Frame",gui,{AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromScale(0.84,0.78),BackgroundColor3=Color3.fromRGB(14,21,34)})
     corner(panel,12)
     create("UISizeConstraint",panel,{MaxSize=Vector2.new(800,620)})
-    label(panel,{Text="BloxSentinel / CLIENT v0.4.0",Position=UDim2.fromOffset(16,12),Size=UDim2.new(1,-32,0,26),TextSize=20,Font=Enum.Font.GothamBold})
+    label(panel,{Text="BloxSentinel / CLIENT v0.4.1",Position=UDim2.fromOffset(16,12),Size=UDim2.new(1,-32,0,26),TextSize=20,Font=Enum.Font.GothamBold})
     label(panel,{Text="Client-visible inventory | Server findings require verification",Position=UDim2.fromOffset(16,40),Size=UDim2.new(1,-32,0,20),TextSize=12,TextColor3=Color3.fromRGB(150,167,192),TextTruncate=Enum.TextTruncate.AtEnd})
     local controls=create("Frame",panel,{Position=UDim2.fromOffset(16,67),Size=UDim2.new(1,-32,0,34),BackgroundTransparency=1})
     local rescan=button(controls,"Rescan",0,0.16)
