@@ -1,22 +1,22 @@
--- BloxSentinel Client v0.3.0 | Client-side, read-only security inventory.
+-- BloxSentinel Client v0.4.0 | Client-side, read-only security inventory.
 -- Run on experiences you own or are authorized to audit. No remote invocations.
 local Sentinel = {}
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 assert(player, "BloxSentinel Client must run in a Roblox client context")
-local VERSION = "0.3.0"
+local VERSION = "0.4.0"
 local LIMIT = 500
 local MAX_SOURCE = 256000
 local running, busy, closed = false, false, false
 local records, connections, knownObjects = {}, {}, {}
-local stats = {objects = 0, remotes = 0, scripts = 0, readable = 0, skipped = 0, truncated = 0, errors = 0}
+local stats = {objects=0, remotes=0, scripts=0, readable=0, skipped=0, empty=0, noTokens=0, truncated=0, sourceBytes=0, analyzedBytes=0, errors=0}
 local lastReport = ""
 local baseline = nil
 local baselineTime = nil
 local gui, list, status, search, filterButton
 local filterMode = 2
-local filters = {"Findings", "Remotes", "Scripts", "Unreadable", "All"}
+local filters = {"Findings", "Remotes", "Scripts", "Unassessed", "All"}
 local rules = {
     {id="DYNAMIC_CODE", pattern="loadstring%s*%(", severity="review", description="Dynamic code evaluation; inspect origin and authorization."},
     {id="ASSET_REQUIRE", pattern="require%s*%(%s*%d+", severity="review", description="External asset module dependency; verify ownership and contents."},
@@ -47,34 +47,119 @@ local function isRemote(obj)
     return obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("UnreliableRemoteEvent")
 end
 
-local function analyzeSource(source)
-    local findings = {}
-    local seen = {}
-    local lineNumber = 0
-    for line in (source .. "\n"):gmatch("(.-)\n") do
-        lineNumber += 1
-        local lower = string.lower(line)
-        if not lower:match("^%s*%-%-") then
-            for _, rule in ipairs(rules) do
-                if lower:find(rule.pattern) then
-                    local key = rule.id .. ":" .. lineNumber
-                    if not seen[key] then
-                        seen[key] = true
-                        table.insert(findings, {
-                            id = rule.id, severity = rule.severity, line = lineNumber,
-                            reason = rule.description
-                        })
-                    end
-                end
-            end
-            if #line > 1500 then
-                table.insert(findings,{id="LONG_LINE", severity="info", line=lineNumber, reason="Unusually long line; inspect generated or encoded code."})
-            end
+local function mask(source)
+    local out={}
+    local i,start=1,1
+    local n=#source
+    local function longOpen(at)
+        if source:byte(at)~=91 then return nil end
+        local j=at+1
+        while source:byte(j)==61 do j+=1 end
+        if source:byte(j)==91 then
+            return j+1, j-at-1
         end
-        if #findings >= 100 then break end
+        return nil
     end
-    return findings
+    local function appendMasked(first,last)
+        if first>start then table.insert(out,source:sub(start,first-1)) end
+        table.insert(out,(source:sub(first,last):gsub("[^\r\n]"," ")))
+        start=last+1
+        i=start
+    end
+    while i<=n do
+        local c=source:byte(i)
+        if c==45 and source:byte(i+1)==45 then
+            local after,equals=longOpen(i+2)
+            if after then
+                local _,last=source:find("]"..string.rep("=",equals).."]",after,true)
+                appendMasked(i,last or n)
+            else
+                local last=(source:find("\n",i+2,true) or (n+1))-1
+                appendMasked(i,last)
+            end
+        elseif c==34 or c==39 or c==96 then
+            local j=i+1
+            while j<=n do
+                local b=source:byte(j)
+                if b==92 then j+=2
+                elseif b==c then break
+                else j+=1 end
+            end
+            appendMasked(i,math.min(j,n))
+        elseif c==91 then
+            local after,equals=longOpen(i)
+            if after then
+                local _,last=source:find("]"..string.rep("=",equals).."]",after,true)
+                appendMasked(i,last or n)
+            else
+                i+=1
+            end
+        else
+            i+=1
+        end
+    end
+    if start<=n then table.insert(out,source:sub(start)) end
+    return table.concat(out)
 end
+
+local function linesOf(source)
+    local result={1}
+    for pos in source:gmatch("()\n") do table.insert(result,pos+1) end
+    return result
+end
+local function lineAt(lines,pos)
+    local lo,hi=1,#lines
+    while lo<hi do
+        local mid=math.floor((lo+hi+1)/2)
+        if lines[mid]<=pos then lo=mid else hi=mid-1 end
+    end
+    return lo
+end
+local function analyzeSource(source)
+    -- Empty source properties and comment/string-only placeholders provide no code evidence.
+    if not source:find("%S") then return {}, "empty" end
+    local masked=mask(source)
+    if not masked:find("%S") then return {}, "no_tokens" end
+    local code=string.lower(masked)
+    local lines=linesOf(source)
+    local findings,seen={},{}
+    for _,rule in ipairs(rules) do
+        local offset=1
+        while #findings<100 do
+            local first,last=code:find(rule.pattern,offset)
+            if not first then break end
+            local line=lineAt(lines,first)
+            local key=rule.id..":"..line
+            if not seen[key] then
+                seen[key]=true
+                table.insert(findings,{id=rule.id,severity=rule.severity,line=line,reason=rule.description})
+            end
+            offset=math.max(first+1,last+1)
+        end
+    end
+    return findings,"readable"
+end
+
+-- Test strings only: never evaluate or run these fixtures.
+local function checkRules()
+    local cases={
+        {source="  \t\n ",expected=0,status="empty"},
+        {source="-- loadstring(fake)\n-- require(123456)",expected=0,status="no_tokens"},
+        {source="local text = 'loadstring(fake)'",expected=0,status="readable"},
+        {source="local answer = 42",expected=0,status="readable"},
+        {source="local x = loadstring\n (value)",expected=1,status="readable",id="DYNAMIC_CODE"},
+        {source="local x = require(123456)",expected=1,status="readable",id="ASSET_REQUIRE"},
+    }
+    local passed=0
+    for _,case in ipairs(cases) do
+        local ok,items,state=pcall(analyzeSource,case.source)
+        if ok and state==case.status and #items==case.expected and (not case.id or items[1].id==case.id) then
+            passed+=1
+        end
+    end
+    return {passed=passed,total=#cases}
+end
+local ruleTest=checkRules()
 
 local function excluded(obj)
     return gui and (obj == gui or obj:IsDescendantOf(gui))
@@ -92,8 +177,20 @@ local function inspect(obj)
     else
         local ok, source = pcall(function() return obj.Source end)
         if ok and type(source) == "string" then
-            item.sourceStatus = #source > MAX_SOURCE and "truncated" or "readable"
-            item.findings = analyzeSource(string.sub(source, 1, MAX_SOURCE))
+            item.sourceBytes=#source
+            local sample=source:sub(1,MAX_SOURCE)
+            local findings,state=analyzeSource(sample)
+            item.findings=findings
+            item.sourceStatus=state
+            if state=="readable" then
+                item.analyzedBytes=#sample
+                if #source>MAX_SOURCE then item.sourceStatus="truncated" end
+            elseif state=="empty" then
+                item.note="Source is empty or whitespace. No code could be inspected."
+            else
+                item.note="No tokens outside comments/literals in sampled source. Could be a placeholder; not assessed."
+            end
+            item.sourceTruncated=#source>MAX_SOURCE
         else
             item.sourceStatus = "unavailable"
             item.note = "Source is restricted in this execution context."
@@ -103,17 +200,24 @@ local function inspect(obj)
 end
 
 local function recount()
-    stats.remotes, stats.scripts, stats.readable, stats.skipped, stats.truncated = 0,0,0,0,0
+    stats.remotes,stats.scripts,stats.readable,stats.skipped,stats.truncated=0,0,0,0,0
+    stats.empty,stats.noTokens,stats.sourceBytes,stats.analyzedBytes=0,0,0,0
     for _, record in pairs(records) do
         if record.kind == "remote" then
             stats.remotes += 1
         else
             stats.scripts += 1
-            if record.sourceStatus == "unavailable" then
-                stats.skipped += 1
+            stats.sourceBytes+=record.sourceBytes or 0
+            stats.analyzedBytes+=record.analyzedBytes or 0
+            if record.sourceStatus=="unavailable" then
+                stats.skipped+=1
+            elseif record.sourceStatus=="empty" then
+                stats.empty+=1
+            elseif record.sourceStatus=="no_tokens" then
+                stats.noTokens+=1
             else
-                stats.readable += 1
-                if record.sourceStatus == "truncated" then stats.truncated += 1 end
+                stats.readable+=1
+                if record.sourceStatus=="truncated" then stats.truncated+=1 end
             end
         end
     end
@@ -203,6 +307,11 @@ local function makeReport()
             completeClientSource=stats.readable-stats.truncated,
             partialClientSource=stats.truncated,
             inaccessibleClientSource=stats.skipped,
+            emptyClientSource=stats.empty,
+            noVisibleTokens=stats.noTokens,
+            returnedSourceBytes=stats.sourceBytes,
+            analyzedSourceBytes=stats.analyzedBytes,
+            syntheticRuleTest=ruleTest,
             serverCoverage="not available"
         },
         baselineComparison=compareSnapshot()
@@ -240,13 +349,14 @@ local function render()
     local query = string.lower(search.Text)
     local shown, matched = 0,0
     local findings = 0
-    for _, record in ipairs(orderedRecords()) do
-        findings += #record.findings
+    for _,record in pairs(records) do findings+=#record.findings end
+    local selected={}
+    for _,record in pairs(records) do
         local visible=filterMode==5
             or (filterMode==2 and record.kind=="remote")
             or (filterMode==1 and #record.findings>0)
             or (filterMode==3 and record.kind=="script")
-            or (filterMode==4 and record.sourceStatus=="unavailable")
+            or (filterMode==4 and record.kind=="script" and record.sourceStatus~="readable" and record.sourceStatus~="truncated")
         local words={record.path,record.class,record.sourceStatus}
         for _,finding in ipairs(record.findings) do
             table.insert(words,finding.id)
@@ -254,8 +364,17 @@ local function render()
         end
         local hay=string.lower(table.concat(words," "))
         if visible and (query=="" or string.find(hay,query,1,true)) then
-            matched += 1
-            if shown < LIMIT then
+            table.insert(selected,record)
+        end
+    end
+    table.sort(selected,function(a,b)
+        if #a.findings~=#b.findings then return #a.findings>#b.findings end
+        if a.path~=b.path then return a.path<b.path end
+        return a.class<b.class
+    end)
+    matched=#selected
+    for _,record in ipairs(selected) do
+        if shown < LIMIT then
                 shown += 1
                 local row=create("Frame",list,{LayoutOrder=shown,Size=UDim2.new(1,-9,0,76),BackgroundColor3=Color3.fromRGB(24,34,49)})
                 corner(row,7)
@@ -268,7 +387,8 @@ local function render()
                     detail=string.format("%s | %s | line %d | %s (+%d more)",string.upper(f.severity),f.id,f.line,f.reason,#record.findings-1)
                 end
                 label(row,{Text=detail,Position=UDim2.fromOffset(10,44),Size=UDim2.new(1,-20,0,28),TextWrapped=true,TextSize=11,TextColor3=Color3.fromRGB(179,192,210),TextYAlignment=Enum.TextYAlignment.Top})
-            end
+        else
+            break
         end
     end
     if matched==0 then
@@ -276,8 +396,8 @@ local function render()
         local emptyMessage="No matching items for the selected filter."
         if filterMode==1 and findings==0 then
             if stats.readable==0 then
-                emptyMessage="No source could be analyzed. Backdoor status: UNKNOWN. Switch to Unreadable or use the Studio scanner."
-            elseif stats.skipped>0 or stats.truncated>0 then
+                emptyMessage="No source with visible code tokens could be analyzed. Status: UNKNOWN. Switch to Unassessed for details."
+            elseif stats.skipped>0 or stats.truncated>0 or stats.empty>0 or stats.noTokens>0 then
                 emptyMessage="No lexical matches in readable source. Coverage is incomplete; backdoor status remains UNKNOWN."
             else
                 emptyMessage="No lexical matches in visible source. Server-side source remains unavailable; this does not establish safety."
@@ -285,7 +405,7 @@ local function render()
         end
         label(row,{Text=emptyMessage,Size=UDim2.fromScale(1,1),TextWrapped=true})
     end
-    status.Text=string.format("%s | %d objects | %d remotes | %d/%d script sources readable | %d unreadable | %d partial\n%d signals | %d/%d shown | Server coverage unavailable",busy and "Scanning" or (running and "Watching" or "Ready"),stats.objects,stats.remotes,stats.readable,stats.scripts,stats.skipped,stats.truncated,findings,shown,matched)
+    status.Text=string.format("%s | %d remotes | %d/%d scripts with code | %d empty | %d no tokens | %d denied\nAnalyzed %d bytes | Rules %d/%d | %d signals | %d errors | %d/%d shown",busy and "Scanning" or (running and "Watching" or "Ready"),stats.remotes,stats.readable,stats.scripts,stats.empty,stats.noTokens,stats.skipped,stats.analyzedBytes,ruleTest.passed,ruleTest.total,findings,stats.errors,shown,matched)
 end
 
 local refreshPending=false
@@ -395,6 +515,12 @@ function Sentinel.Close()
     baseline=nil
     baselineTime=nil
 end
+function Sentinel.Diagnostics()
+    if closed then return nil,"Scanner closed" end
+    if busy then return nil,"Wait for scan to finish" end
+    recount()
+    return HttpService:JSONEncode({version=VERSION,counts=table.clone(stats),ruleTest=ruleTest,serverCoverage="unavailable"})
+end
 function Sentinel.GetLastReport()
     return lastReport
 end
@@ -405,14 +531,15 @@ if playerGui then
     local panel=create("Frame",gui,{AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromScale(0.84,0.78),BackgroundColor3=Color3.fromRGB(14,21,34)})
     corner(panel,12)
     create("UISizeConstraint",panel,{MaxSize=Vector2.new(800,620)})
-    label(panel,{Text="BloxSentinel / CLIENT v0.3.0",Position=UDim2.fromOffset(16,12),Size=UDim2.new(1,-32,0,26),TextSize=20,Font=Enum.Font.GothamBold})
+    label(panel,{Text="BloxSentinel / CLIENT v0.4.0",Position=UDim2.fromOffset(16,12),Size=UDim2.new(1,-32,0,26),TextSize=20,Font=Enum.Font.GothamBold})
     label(panel,{Text="Client-visible inventory | Server findings require verification",Position=UDim2.fromOffset(16,40),Size=UDim2.new(1,-32,0,20),TextSize=12,TextColor3=Color3.fromRGB(150,167,192),TextTruncate=Enum.TextTruncate.AtEnd})
     local controls=create("Frame",panel,{Position=UDim2.fromOffset(16,67),Size=UDim2.new(1,-32,0,34),BackgroundTransparency=1})
-    local rescan=button(controls,"Rescan",0,0.18)
-    filterButton=button(controls,"Remotes",0.18,0.25)
-    local capture=button(controls,"Baseline",0.43,0.21)
-    local export=button(controls,"JSON",0.64,0.19)
-    local close=button(controls,"Close",0.83,0.17)
+    local rescan=button(controls,"Rescan",0,0.16)
+    filterButton=button(controls,"Remotes",0.16,0.22)
+    local capture=button(controls,"Baseline",0.38,0.17)
+    local export=button(controls,"JSON",0.55,0.15)
+    local diagnostics=button(controls,"Stats",0.70,0.15)
+    local close=button(controls,"Close",0.85,0.15)
     search=create("TextBox",panel,{Position=UDim2.fromOffset(16,112),Size=UDim2.new(1,-32,0,32),PlaceholderText="Filter path, class or rule...",Text="",ClearTextOnFocus=false,BackgroundColor3=Color3.fromRGB(29,41,59),TextColor3=Color3.fromRGB(235,242,255),PlaceholderColor3=Color3.fromRGB(156,170,191),Font=Enum.Font.Gotham,TextSize=13})
     corner(search,6)
     status=label(panel,{Text="Preparing scan...",Position=UDim2.fromOffset(16,151),Size=UDim2.new(1,-32,0,43),TextSize=11,TextWrapped=true,TextColor3=Color3.fromRGB(151,199,240)})
@@ -430,6 +557,18 @@ if playerGui then
     capture.Activated:Connect(function()
         local ok,err=Sentinel.CaptureBaseline()
         status.Text=ok and "Baseline saved in memory. Rescan, then export JSON to compare." or err
+    end)
+    diagnostics.Activated:Connect(function()
+        local report,err=Sentinel.Diagnostics()
+        if not report then status.Text=err; return end
+        local copied=false
+        if type(setclipboard)=="function" then copied=pcall(setclipboard,report) end
+        if copied then
+            status.Text="Compact diagnostics copied. Rescan or change filter to restore counters."
+        else
+            print("[BloxSentinel diagnostics] "..report)
+            status.Text="Compact diagnostics printed to output."
+        end
     end)
     export.Activated:Connect(function()
         local report,err=Sentinel.Report()
