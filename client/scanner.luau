@@ -1,11 +1,11 @@
--- BloxSentinel Client v0.5.0 | Client-side, read-only inventory and lifecycle observations.
+-- BloxSentinel Client v0.6.0 | Client-side, read-only inventory and lifecycle observations.
 -- Run on experiences you own or are authorized to audit. No remote invocations.
 local Sentinel = {}
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 assert(player, "BloxSentinel Client must run in a Roblox client context")
-local VERSION = "0.5.0"
+local VERSION = "0.6.0"
 local LIMIT = 250
 local MAX_SOURCE = 256000
 local running, busy, closed = false, false, false
@@ -14,10 +14,9 @@ local stats = {objects=0, remotes=0, scripts=0, readable=0, skipped=0, empty=0, 
 local lastReport = ""
 local watchStarted=os.clock()
 local baseline = nil
-local baselineTime = nil
 local gui,list,status,search,footer
 local filterMode="Observations"
-local filters={"Observations","Findings","Remotes","Scripts","Unassessed","All"}
+local filters={"Observations","Findings","Remotes","Scripts","Unassessed","All","Diff"}
 local statsDirty=true
 local inventoryRevision=0
 local lastRenderedKey=nil
@@ -478,43 +477,199 @@ local function refreshRecords()
     end
 end
 
-local function snapshot()
+-- Developer-selected reference snapshots. No remote calls, scripts, or object mutation.
+local BASELINE_FORMAT="BloxSentinel-reference-1"
+local BASELINE_MAX_ROWS=120000
+local BASELINE_MAX_BYTES=14000000
+local coverageStates={readable=true,truncated=true,empty=true,no_tokens=true,unavailable=true,not_applicable=true,unknown=true}
+local function inventoryKey(class,path)
+    return class.."\0"..path
+end
+local function newSnapshotRow(class,path)
+    return {class=class,path=path,kind=categoryFor(class),count=0,coverage={}}
+end
+local function snapshotFromInventory(inventory)
     local result={}
-    for _,record in pairs(records) do
-        local key=record.class .. "\0" .. record.path
+    for _,record in pairs(inventory) do
+        local key=inventoryKey(record.class,record.path)
         local row=result[key]
-        if row then
-            row.count += 1
-        else
-            result[key]={class=record.class, path=record.path, kind=record.kind, count=1}
+        if not row then
+            row=newSnapshotRow(record.class,record.path)
+            result[key]=row
         end
+        row.count=row.count+1
+        local state=coverageStates[record.sourceStatus] and record.sourceStatus or "unknown"
+        row.coverage[state]=(row.coverage[state] or 0)+1
     end
     return result
 end
-
+local function sortedSnapshot(map)
+    local rows={}
+    for _,row in pairs(map) do rows[#rows+1]=row end
+    table.sort(rows,function(a,b)
+        if a.path~=b.path then return a.path<b.path end
+        return a.class<b.class
+    end)
+    return rows
+end
+local function isWhole(value)
+    return type(value)=="number" and value>=0 and value<=9007199254740991 and value==math.floor(value)
+end
+local function validateReference(value)
+    if type(value)~="table" or value.format~=BASELINE_FORMAT or type(value.rows)~="table" then
+        return nil,"Invalid reference format. Use Copy in the Baseline panel."
+    end
+    if not isWhole(value.placeId) or not isWhole(value.gameId) or type(value.capturedAtUTC)~="string"
+        or #value.capturedAtUTC>80 or #value.rows>BASELINE_MAX_ROWS then
+        return nil,"Invalid reference metadata or too many rows."
+    end
+    local result,total,rowsVisited={},0,0
+    for key in pairs(value.rows) do
+        if not isWhole(key) or key<1 or key>#value.rows then return nil,"Reference rows must be an array." end
+        rowsVisited=rowsVisited+1
+    end
+    if rowsVisited~=#value.rows then return nil,"Reference rows are incomplete." end
+    for _,row in ipairs(value.rows) do
+        if type(row)~="table" or type(row.class)~="string" or categoryFor(row.class)=="other"
+            or type(row.path)~="string" or #row.path<1 or #row.path>8192
+            or not isWhole(row.count) or row.count<1 or row.count>10000000 or type(row.coverage)~="table" then
+            return nil,"Invalid reference row."
+        end
+        local key=inventoryKey(row.class,row.path)
+        if result[key] then return nil,"Duplicate path/class row in reference." end
+        local clean=newSnapshotRow(row.class,row.path)
+        clean.count=row.count
+        local sum=0
+        for state,count in pairs(row.coverage) do
+            if not coverageStates[state] or not isWhole(count) or count>row.count then
+                return nil,"Invalid source coverage values."
+            end
+            sum=sum+count
+            if count>0 then clean.coverage[state]=count end
+        end
+        if sum~=row.count then return nil,"Reference source counts do not match inventory." end
+        total=total+row.count
+        if total>10000000 then return nil,"Reference instance count exceeds limit." end
+        result[key]=clean
+    end
+    return result,{capturedAtUTC=value.capturedAtUTC,placeId=value.placeId,gameId=value.gameId,rows=#value.rows,instances=total}
+end
+local function sameCoverage(a,b)
+    for state in pairs(coverageStates) do
+        if (a[state] or 0)~=(b[state] or 0) then return false end
+    end
+    return true
+end
+local function compareReferences(reference,current)
+    local result={added={},removed={},coverageChanged={},rows={},unchangedPaths=0,
+        addedInstances=0,removedInstances=0}
+    local function change(action,old,new,count)
+        local row=new or old
+        local item={change=action,class=row.class,path=row.path,kind=row.kind,count=count,
+            previousCount=old and old.count or 0,currentCount=new and new.count or 0,
+            previousCoverage=old and old.coverage or {},currentCoverage=new and new.coverage or {}}
+        result.rows[#result.rows+1]=item
+        result[action][#result[action]+1]=item
+    end
+    for key,new in pairs(current) do
+        local old=reference[key]
+        local delta=new.count-(old and old.count or 0)
+        if delta>0 then
+            change("added",old,new,delta)
+            result.addedInstances=result.addedInstances+delta
+        elseif delta==0 then
+            if sameCoverage(old.coverage,new.coverage) then result.unchangedPaths=result.unchangedPaths+1
+            else change("coverageChanged",old,new,0) end
+        end
+    end
+    for key,old in pairs(reference) do
+        local new=current[key]
+        local delta=old.count-(new and new.count or 0)
+        if delta>0 then
+            change("removed",old,new,delta)
+            result.removedInstances=result.removedInstances+delta
+        end
+    end
+    local function less(a,b)
+        if a.kind~=b.kind then return a.kind=="remote" end
+        if a.change~=b.change then return a.change<b.change end
+        if a.path~=b.path then return a.path<b.path end
+        return a.class<b.class
+    end
+    table.sort(result.rows,less)
+    table.sort(result.added,less)
+    table.sort(result.removed,less)
+    table.sort(result.coverageChanged,less)
+    return result
+end
+local function referenceSummary(result)
+    if not result then return nil end
+    return {capturedAtUTC=result.capturedAtUTC,referencePlaceId=result.referencePlaceId,
+        differentPlace=result.differentPlace,referencePaths=result.referencePaths,
+        addedPaths=#result.added,removedPaths=#result.removed,coverageChangedPaths=#result.coverageChanged,
+        addedInstances=result.addedInstances,removedInstances=result.removedInstances,unchangedPaths=result.unchangedPaths}
+end
+local function checkReference()
+    local function make(class,path,state)
+        return {class=class,path=path,sourceStatus=state}
+    end
+    local ref=snapshotFromInventory({make("RemoteEvent","demo.r","not_applicable"),
+        make("Script","demo.s","empty"),make("Script","demo.s","empty"),make("LocalScript","demo.old","empty")})
+    local current=snapshotFromInventory({make("RemoteEvent","demo.r","not_applicable"),
+        make("Script","demo.s","empty"),make("LocalScript","demo.new","empty")})
+    local tests={
+        function()
+            local d=compareReferences(ref,current)
+            return d.addedInstances==1 and d.removedInstances==2 and #d.added==1 and #d.removed==2 and d.unchangedPaths==1
+        end,
+        function()
+            local a=snapshotFromInventory({make("ModuleScript","demo.m","empty")})
+            local b=snapshotFromInventory({make("ModuleScript","demo.m","readable")})
+            local d=compareReferences(a,b)
+            return #d.coverageChanged==1 and #d.added==0 and #d.removed==0
+        end,
+        function()
+            local d=compareReferences(ref,ref)
+            return #d.rows==0 and d.unchangedPaths==3
+        end,
+        function()
+            local map,meta=validateReference({format=BASELINE_FORMAT,placeId=1,gameId=2,capturedAtUTC="sample",rows=sortedSnapshot(ref)})
+            return map~=nil and meta.rows==3 and meta.instances==4 and #compareReferences(ref,map).rows==0
+        end,
+        function()
+            local row=sortedSnapshot(ref)[1]
+            return validateReference({format=BASELINE_FORMAT,placeId=1,gameId=2,capturedAtUTC="sample",rows={row,row}})==nil
+        end,
+        function()
+            local row={class="Script",path="demo.bad",count=2,coverage={empty=1}}
+            return validateReference({format=BASELINE_FORMAT,placeId=1,gameId=2,capturedAtUTC="sample",rows={row}})==nil
+        end,
+        function()
+            return validateReference({format="wrong",rows={}})==nil
+        end
+    }
+    local passed,failed=0,{}
+    for i,test in ipairs(tests) do
+        local ok,value=pcall(test)
+        if ok and value then passed=passed+1 else failed[#failed+1]=i end
+    end
+    return {passed=passed,total=#tests,failed=failed}
+end
+local referenceTest=checkReference()
+local baselineMeta=nil
+local baselineRevision=0
+local function snapshot()
+    return snapshotFromInventory(records)
+end
 local function compareSnapshot()
     if not baseline then return nil end
-    local current=snapshot()
-    local added,removed={},{}
-    for key,row in pairs(current) do
-        local delta=row.count-(baseline[key] and baseline[key].count or 0)
-        if delta>0 then table.insert(added,{class=row.class,path=row.path,kind=row.kind,count=delta}) end
-    end
-    for key,row in pairs(baseline) do
-        local delta=row.count-(current[key] and current[key].count or 0)
-        if delta>0 then table.insert(removed,{class=row.class,path=row.path,kind=row.kind,count=delta}) end
-    end
-    local function sortRows(a,b)
-        if a.path ~= b.path then return a.path < b.path end
-        return a.class < b.class
-    end
-    table.sort(added,sortRows)
-    table.sort(removed,sortRows)
-    return {
-        capturedAtUTC=baselineTime,
-        added=added,removed=removed,
-        note="Path and class comparison of client-visible remotes and scripts. Renames or replication changes may appear as removal/addition. No causal attribution."
-    }
+    local result=compareReferences(baseline,snapshot())
+    result.capturedAtUTC=baselineMeta.capturedAtUTC
+    result.referencePlaceId=baselineMeta.placeId
+    result.differentPlace=baselineMeta.placeId~=game.PlaceId or baselineMeta.gameId~=game.GameId
+    result.referencePaths=baselineMeta.rows
+    result.note="Reference is user-selected, not verified clean. Path/class counts and source visibility are compared. Streaming, renaming, different game versions and client context can cause differences. No server execution is assessed."
+    return result
 end
 
 local function makeReport()
@@ -539,7 +694,12 @@ local function makeReport()
             syntheticRuleTest=ruleTest,
             serverCoverage="not available"
         },
-        baselineComparison=compareSnapshot(),
+        baselineComparison=(function()
+            local result=compareSnapshot()
+            if result then result.rows=nil end -- Avoid duplicating the same differences in the exported JSON.
+            return result
+        end)(),
+        referenceTest=referenceTest,
         behaviorTest=behaviorTest,
         observations=observationRows(behavior),
         objectChanges={counts=table.clone(behavior.counts),recent=table.clone(behavior.recent),limit=behavior.recentLimit},
@@ -576,9 +736,9 @@ local function updateStatus()
         state,stats.objects,stats.remotes,stats.scripts)
     local cover=string.format("Source: %d assessed | %d empty | %d no tokens | %d denied | %d bytes",
         stats.readable,stats.empty,stats.noTokens,stats.skipped,stats.analyzedBytes)
-    local detail=string.format("Code matches: %d | Observations: +%d / -%d | Source tests %d/%d | Behavior tests %d/%d | Errors: %d",
+    local detail=string.format("Code matches: %d | Observations: +%d / -%d | Source tests %d/%d | Behavior %d/%d | Reference %d/%d | Errors: %d",
         stats.signals,behavior.counts.added,behavior.counts.removed,ruleTest.passed,ruleTest.total,
-        behaviorTest.passed,behaviorTest.total,stats.errors)
+        behaviorTest.passed,behaviorTest.total,referenceTest.passed,referenceTest.total,stats.errors)
     status.Text=countText.."\n"..cover.."\n"..detail
 end
 local function showEmpty(text)
@@ -623,7 +783,7 @@ local function render(force)
     updateStatus()
     local query=string.lower(search.Text)
     local revision=filterMode=="Observations" and (behavior.counts.added+behavior.counts.removed) or inventoryRevision
-    local key=filterMode.."\0"..query.."\0"..tostring(revision)
+    local key=filterMode.."\0"..query.."\0"..tostring(revision).."\0"..tostring(baselineRevision)
     if not force and key==lastRenderedKey then return end
     lastRenderedKey=key
     for _,child in ipairs(list:GetChildren()) do
@@ -660,6 +820,32 @@ local function render(force)
         end
         footer.Text=string.format("%d/%d shown | %d repeating paths | %d script groups | %d remote groups | %d ungrouped events",
             shown,matched,summary.repeatedGroups,summary.scriptGroups,summary.remoteGroups,summary.ungroupedEvents)
+    elseif filterMode=="Diff" then
+        local result=compareSnapshot()
+        if not result then
+            showEmpty("No reference captured or imported. Open Baseline to capture this inventory or import a reference from another session.")
+            footer.Text="A reference snapshot is required. Use a known-good version when available."
+        else
+            local titles={added="Added / increased",removed="Removed / decreased",coverageChanged="Source visibility changed"}
+            for _,item in ipairs(result.rows) do
+                local hay=string.lower(item.path.." "..item.class.." "..item.change.." "..item.kind)
+                if query=="" or string.find(hay,query,1,true) then
+                    matched=matched+1
+                    if shown<LIMIT then
+                        shown=shown+1
+                        local detail=string.format("Reference: %d | Current: %d | %s",item.previousCount,item.currentCount,
+                            item.change=="coverageChanged" and "Source availability differs; code change not established." or "Inventory difference; requires review.")
+                        addRow(shown,titles[item.change].." | "..item.class,item.path,detail,Color3.fromRGB(157,207,240))
+                    end
+                end
+            end
+            if matched==0 then
+                showEmpty(query~="" and "No differences match this filter." or "No path/count or source-coverage differences in visible inventory. This does not confirm that the game is safe.")
+            end
+            footer.Text=string.format("%d/%d shown | +%d instances | -%d instances | %d coverage differences%s",
+                shown,matched,result.addedInstances,result.removedInstances,#result.coverageChanged,
+                result.differentPlace and " | Different place!" or "")
+        end
     else
         local selected={}
         for _,record in pairs(records) do
@@ -690,7 +876,11 @@ local function render(force)
         for i=1,math.min(LIMIT,matched) do
             local record=selected[i]
             local detail=displaySource(record.sourceStatus)
-            if record.kind=="remote" then detail="Remote inventory only. Server handler not visible." end
+            if record.kind=="remote" then
+                detail=record.class.." | Visible endpoint; server handler and response not assessed."
+            else
+                detail=detail..string.format(" | Returned %d bytes | Analyzed %d bytes | %d matches",record.sourceBytes or 0,record.analyzedBytes or 0,#record.findings)
+            end
             if #record.findings>0 then
                 local f=record.findings[1]
                 detail=string.format("%s | %s | line %d | %s (+%d more)",string.upper(f.severity),f.id,f.line,f.reason,#record.findings-1)
@@ -842,10 +1032,48 @@ function Sentinel.CaptureBaseline()
     if closed then return nil,"Scanner closed" end
     if busy then return nil,"Wait for scan to finish" end
     refreshRecords()
-    baseline=snapshot()
-    baselineTime=os.date("!%Y-%m-%dT%H:%M:%SZ")
+    local map=snapshot()
+    local paths,instances=0,0
+    for _,row in pairs(map) do
+        paths+=1
+        instances+=row.count
+    end
+    if paths>BASELINE_MAX_ROWS then return nil,"Too many paths for a reference." end
+    baseline=map
+    baselineMeta={capturedAtUTC=os.date("!%Y-%m-%dT%H:%M:%SZ"),placeId=game.PlaceId,gameId=game.GameId,rows=paths,instances=instances}
+    baselineRevision+=1
     return true
 end
+function Sentinel.ExportBaseline()
+    if closed then return nil,"Scanner closed" end
+    if not baseline then return nil,"Capture or import a reference first." end
+    local ok,value=pcall(function()
+        return HttpService:JSONEncode({format=BASELINE_FORMAT,version=VERSION,
+            placeId=baselineMeta.placeId,gameId=baselineMeta.gameId,capturedAtUTC=baselineMeta.capturedAtUTC,rows=sortedSnapshot(baseline)})
+    end)
+    if not ok or type(value)~="string" then return nil,"Reference export failed." end
+    if #value>BASELINE_MAX_BYTES then return nil,"Reference JSON is too large to export." end
+    return value
+end
+function Sentinel.ImportBaseline(raw)
+    if closed then return nil,"Scanner closed" end
+    if busy then return nil,"Wait for scan to finish" end
+    if type(raw)~="string" or #raw==0 or #raw>BASELINE_MAX_BYTES then return nil,"Reference JSON is empty or too large." end
+    local ok,value=pcall(function() return HttpService:JSONDecode(raw) end)
+    if not ok then return nil,"Reference JSON could not be decoded." end
+    local map,meta=validateReference(value)
+    if not map then return nil,meta end
+    baseline=map
+    baselineMeta=meta
+    baselineRevision+=1
+    return true
+end
+function Sentinel.ClearBaseline()
+    baseline=nil
+    baselineMeta=nil
+    baselineRevision+=1
+end
+
 function Sentinel.Rescan()
     task.spawn(scan)
 end
@@ -856,8 +1084,7 @@ function Sentinel.Close()
     table.clear(records)
     table.clear(knownObjects)
     behavior=newBehavior()
-    baseline=nil
-    baselineTime=nil
+    Sentinel.ClearBaseline()
 end
 function Sentinel.Diagnostics()
     if closed then return nil,"Scanner closed" end
@@ -866,6 +1093,7 @@ function Sentinel.Diagnostics()
     return HttpService:JSONEncode({
         version=VERSION,counts=table.clone(stats),ruleTest=ruleTest,behaviorTest=behaviorTest,serverCoverage="unavailable",
         observations=observationRows(behavior,40),
+        baselineSummary=referenceSummary(compareSnapshot()),referenceTest=referenceTest,
         objectChanges={counts=table.clone(behavior.counts),recent=table.clone(behavior.recent),limit=behavior.recentLimit,
             explanation="Client-observed membership changes since last scan. Normal gameplay, streaming and replication may cause changes. Removed paths may reflect the last observed path."}
     })
@@ -881,7 +1109,7 @@ if playerGui then
     local panel=create("Frame",gui,{AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromScale(0.90,0.88),BackgroundColor3=Color3.fromRGB(14,21,34)})
     corner(panel,12)
     create("UISizeConstraint",panel,{MaxSize=Vector2.new(900,720)})
-    label(panel,{Text="BloxSentinel / CLIENT v0.5.0",Position=UDim2.fromOffset(16,12),Size=UDim2.new(1,-32,0,26),TextSize=20,Font=Enum.Font.GothamBold})
+    label(panel,{Text="BloxSentinel / CLIENT v0.6.0",Position=UDim2.fromOffset(16,12),Size=UDim2.new(1,-32,0,26),TextSize=20,Font=Enum.Font.GothamBold})
     label(panel,{Text="Lifecycle observations | Source signals | Server coverage unavailable",Position=UDim2.fromOffset(16,40),Size=UDim2.new(1,-32,0,20),TextSize=12,TextColor3=Color3.fromRGB(150,167,192),TextTruncate=Enum.TextTruncate.AtEnd})
     local controls=create("Frame",panel,{Position=UDim2.fromOffset(16,67),Size=UDim2.new(1,-32,0,34),BackgroundTransparency=1})
     local rescan=button(controls,"Rescan",0,0.22)
@@ -891,7 +1119,7 @@ if playerGui then
     local close=button(controls,"Close",0.82,0.18)
     local tabs=create("Frame",panel,{Position=UDim2.fromOffset(16,110),Size=UDim2.new(1,-32,0,30),BackgroundTransparency=1})
     local tabButtons={}
-    local widths={0.22,0.17,0.16,0.15,0.19,0.11}
+    local widths={0.19,0.14,0.13,0.12,0.18,0.10,0.14}
     local offset=0
     for i,name in ipairs(filters) do
         local mode=name
@@ -901,6 +1129,7 @@ if playerGui then
         if mode==filterMode then tab.BackgroundColor3=Color3.fromRGB(22,111,121) end
         tab.Activated:Connect(function()
             filterMode=mode
+            if mode=="Diff" and not busy then refreshRecords() end
             for key,value in pairs(tabButtons) do
                 value.BackgroundColor3=key==mode and Color3.fromRGB(22,111,121) or Color3.fromRGB(39,55,77)
             end
@@ -919,9 +1148,67 @@ if playerGui then
     search:GetPropertyChangedSignal("Text"):Connect(scheduleRender)
 
     close.Activated:Connect(Sentinel.Close)
+    local referencePanel=create("Frame",panel,{Name="ReferencePanel",AnchorPoint=Vector2.new(0.5,0.5),
+        Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromScale(0.94,0.88),ZIndex=30,
+        BackgroundColor3=Color3.fromRGB(20,31,46),ClipsDescendants=true,Visible=false})
+    corner(referencePanel,10)
+    label(referencePanel,{Text="Reference inventory",Position=UDim2.fromOffset(14,10),
+        Size=UDim2.new(1,-28,0,25),Font=Enum.Font.GothamBold,TextSize=17,ZIndex=31})
+    label(referencePanel,{Text="Capture a reference, copy it for another session, or paste a saved JSON below. Differences are observations, not confirmed backdoors.",
+        Position=UDim2.fromOffset(14,39),Size=UDim2.new(1,-28,0,48),TextWrapped=true,ZIndex=31,TextSize=12})
+    local referenceLabel=label(referencePanel,{Text="No reference",Position=UDim2.fromOffset(14,92),
+        Size=UDim2.new(1,-28,0,33),TextWrapped=true,ZIndex=31,TextSize=12,TextColor3=Color3.fromRGB(158,209,238)})
+    local input=create("TextBox",referencePanel,{Position=UDim2.fromOffset(14,132),Size=UDim2.new(1,-28,1,-220),
+        BackgroundColor3=Color3.fromRGB(10,18,30),TextColor3=Color3.fromRGB(226,237,246),TextSize=11,Font=Enum.Font.Code,
+        Text="",PlaceholderText="Paste reference JSON here",ClearTextOnFocus=false,MultiLine=true,TextWrapped=false,
+        TextXAlignment=Enum.TextXAlignment.Left,TextYAlignment=Enum.TextYAlignment.Top,ZIndex=31})
+    corner(input,6)
+    local referenceControls=create("Frame",referencePanel,{Position=UDim2.new(0,14,1,-80),Size=UDim2.new(1,-28,0,36),
+        BackgroundTransparency=1,ZIndex=31})
+    local take=button(referenceControls,"Capture",0,0.22)
+    local copy=button(referenceControls,"Copy",0.22,0.18)
+    local import=button(referenceControls,"Import",0.40,0.22)
+    local clear=button(referenceControls,"Clear",0.62,0.18)
+    local finish=button(referenceControls,"Close",0.80,0.20)
+    for _,b in ipairs({take,copy,import,clear,finish}) do b.ZIndex=32 end
+    local function describeReference(message)
+        local info=baselineMeta and string.format("%d paths / %d instances | %s",baselineMeta.rows,baselineMeta.instances,baselineMeta.capturedAtUTC) or "No reference captured."
+        if baselineMeta and (baselineMeta.placeId~=game.PlaceId or baselineMeta.gameId~=game.GameId) then
+            info=info.." | Different place"
+        end
+        referenceLabel.Text=message and (message.." | "..info) or info
+    end
     capture.Activated:Connect(function()
+        referencePanel.Visible=true
+        describeReference()
+    end)
+    take.Activated:Connect(function()
         local ok,err=Sentinel.CaptureBaseline()
-        status.Text=ok and "Baseline saved in memory. Rescan, then export JSON to compare." or err
+        describeReference(ok and "Reference captured." or err)
+    end)
+    copy.Activated:Connect(function()
+        local data,err=Sentinel.ExportBaseline()
+        if not data then describeReference(err);return end
+        if type(setclipboard)=="function" and pcall(setclipboard,data) then
+            describeReference("Reference copied.")
+        else
+            input.Text=data
+            describeReference("Reference in text box; select and copy it.")
+        end
+    end)
+    import.Activated:Connect(function()
+        local ok,err=Sentinel.ImportBaseline(input.Text)
+        if ok then input.Text="" end
+        describeReference(ok and "Reference imported." or err)
+    end)
+    clear.Activated:Connect(function()
+        Sentinel.ClearBaseline()
+        input.Text=""
+        describeReference("Reference cleared.")
+    end)
+    finish.Activated:Connect(function()
+        referencePanel.Visible=false
+        render(true)
     end)
     diagnostics.Activated:Connect(function()
         local report,err=Sentinel.Diagnostics()
