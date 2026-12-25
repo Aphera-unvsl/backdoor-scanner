@@ -1,42 +1,65 @@
--- BloxSentinel Client v0.6.0 | Client-side, read-only inventory and lifecycle observations.
--- Run on experiences you own or are authorized to audit. No remote invocations.
+-- BloxSentinel Client v0.7.0 | Client-side read-only inventory + signature + behavioral probe detection.
+-- Run on experiences you own or are authorized to audit.
+-- Behavioral probe FIRES remotes and MUST only be used on your own/authorized games.
 local Sentinel = {}
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 assert(player, "BloxSentinel Client must run in a Roblox client context")
-local VERSION = "0.6.0"
+local VERSION = "0.7.0"
 local LIMIT = 250
 local MAX_SOURCE = 256000
 local running, busy, closed = false, false, false
 local records, connections, knownObjects = {}, {}, {}
-local stats = {objects=0, remotes=0, scripts=0, readable=0, skipped=0, empty=0, noTokens=0, truncated=0, sourceBytes=0, analyzedBytes=0, errors=0, signals=0}
+local stats = {objects=0, remotes=0, scripts=0, readable=0, skipped=0, empty=0, noTokens=0, truncated=0, sourceBytes=0, analyzedBytes=0, errors=0, signals=0, criticals=0, backdoors=0}
 local lastReport = ""
 local watchStarted=os.clock()
 local baseline = nil
 local gui,list,status,search,footer
 local filterMode="Observations"
-local filters={"Observations","Findings","Remotes","Scripts","Unassessed","All","Diff"}
+local filters={"Observations","Findings","Backdoors","Remotes","Scripts","Unassessed","All","Diff"}
 local statsDirty=true
 local inventoryRevision=0
 local lastRenderedKey=nil
+local probing=false
+local probeResults={}
+
+-- === KURAL TABLOSU (genişletilmiş) ===
 local rules = {
     {id="DYNAMIC_CODE", pattern="loadstring%s*%(", severity="review", description="Dynamic code evaluation; inspect origin and authorization."},
     {id="ASSET_REQUIRE", pattern="require%s*%(%s*%d+", severity="review", description="External asset module dependency; verify ownership and contents."},
+    {id="REQUIRE_LOAD_CHAIN", pattern="require%s*%(%s*%d+%s*%)%s*%.", severity="critical", description="CRITICAL: require(assetId).method chain. Classic backdoor loader pattern."},
+    {id="KNOWN_BACKDOOR_ASSET_6666666", pattern="require%s*%(%s*6666666%s*%)", severity="critical", description="CRITICAL: Known backdoor asset ID 6666666 (c00lkidd family)."},
+    {id="KNOWN_BACKDOOR_ASSET_LOAD", pattern="require%s*%(%s*%d+%s*%)%s*%.%s*load%s*%(", severity="critical", description="CRITICAL: require(NNN).load(...) pattern, common backdoor bootstrap."},
+    {id="LOADSTRING_REQUIRE", pattern="loadstring%s*%(%s*require", severity="critical", description="CRITICAL: loadstring(require(...)) chain."},
     {id="HTTP_REQUEST", pattern=":%s*getasync%s*%(", severity="info", description="HTTP read; verify endpoint and usage."},
     {id="HTTP_REQUEST", pattern=":%s*requestasync%s*%(", severity="info", description="HTTP request; verify endpoint and usage."},
     {id="HTTP_POST", pattern=":%s*postasync%s*%(", severity="info", description="HTTP submission; verify destination and data."},
     {id="ENCODING", pattern="string%s*%.%s*char%s*%(", severity="info", description="Character construction; may be normal encoding or obfuscation."},
+    {id="ENCODING_REVERSE", pattern="string%s*%.%s*reverse%s*%(", severity="info", description="String reverse; often used in obfuscation."},
     {id="ENVIRONMENT_ACCESS", pattern="getfenv%s*%(", severity="info", description="Dynamic environment access; review its purpose."},
     {id="ENVIRONMENT_CHANGE", pattern="setfenv%s*%(", severity="review", description="Dynamic environment modification; review its purpose."},
     {id="ASSET_INSERTION", pattern=":%s*loadasset%s*%(", severity="review", description="Dynamic asset loading; review asset origin."},
     {id="SHARED_STATE", pattern="_g%s*%[", severity="info", description="Global table access; review shared state dependencies."},
-    {id="HTTP_JSON_DECODE", pattern=":%s*jsondecode%s*%(", severity="info", description="External or serialized data parsing; inspect trust boundaries if relevant."},
-    {id="SERVER_HANDLER", pattern="%.onserverevent%s*:%s*connect%s*%(", severity="review", description="Server event handler reference; developer should verify server-side validation."},
-    {id="SERVER_CALLBACK", pattern="%.onserverinvoke%s*=", severity="review", description="Server callback reference; developer should verify server-side validation."},
+    {id="HTTP_JSON_DECODE", pattern=":%s*jsondecode%s*%(", severity="info", description="External or serialized data parsing."},
+    {id="SERVER_HANDLER", pattern="%.onserverevent%s*:%s*connect%s*%(", severity="review", description="Server event handler reference."},
+    {id="SERVER_CALLBACK", pattern="%.onserverinvoke%s*=", severity="review", description="Server callback reference."},
+    {id="WEBHOOK_URL", pattern="discord%.com/api/webhooks", severity="critical", description="CRITICAL: Discord webhook URL. Classic exfiltration endpoint."},
+    {id="WEBHOOK_DISCORD", pattern="discord%.gg/", severity="review", description="Discord invite link inside script. Common in backdoor payloads."},
+    {id="EXTERNAL_URL", pattern="https?://[%w%.%-]+", severity="info", description="External URL reference. Review if unexpected."},
 }
 
--- Observation engine, operating only on already-observed instance lifecycle data.
+-- === İMZA TABLOLARI ===
+local KNOWN_BACKDOOR_REMOTE_NAMES = {
+    "backdoor", "c00lkidd", "lalol", "lalolhub", "owner", "adminpanel",
+    "req", "load", "execute", "command", "cmd", "lh",
+}
+
+local KNOWN_BACKDOOR_ASSET_IDS = {
+    "6666666", "171016405", "1463182045",
+}
+
+-- === OBSERVATION ENGINE (mevcut, aynı) ===
 local function newBehavior(recentLimit,priorityLimit,otherLimit)
     return {
         groups={},counts={added=0,removed=0},
@@ -139,7 +162,6 @@ local function observationRows(engine,limit)
             lastSourceStatus=g.lastSourceStatus,repeated=cyclic}
     end
     local function rank(row)
-        -- Display priority only. This does not estimate maliciousness.
         if row.category~="other" then return row.repeated and 0 or 1 end
         return row.repeated and 2 or 3
     end
@@ -159,7 +181,7 @@ local function observationRows(engine,limit)
         retainedEvents=#engine.recent,totalEvents=engine.counts.added+engine.counts.removed}
 end
 
--- Only synthetic event data. These tests never create or touch game objects.
+-- === BEHAVIOR TESTS (mevcut, aynı) ===
 local function checkBehavior()
     local tests={}
     local function event(e,action,t,class,name,path,prior)
@@ -257,6 +279,7 @@ local function isRemote(obj)
     return obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("UnreliableRemoteEvent")
 end
 
+-- === MASK + ANALYZE (mevcut, aynı) ===
 local function mask(source)
     local out={}
     local i,start=1,1
@@ -326,7 +349,6 @@ local function lineAt(lines,pos)
     return lo
 end
 local function analyzeSource(source)
-    -- Empty source properties and comment/string-only placeholders provide no code evidence.
     if not source:find("%S") then return {}, "empty" end
     local masked=mask(source)
     if not masked:find("%S") then return {}, "no_tokens" end
@@ -350,7 +372,7 @@ local function analyzeSource(source)
     return findings,"readable"
 end
 
--- Test strings only: never evaluate or run these fixtures.
+-- === RULE TESTS (genişletilmiş) ===
 local function checkRules()
     local cases={
         {source="  \t\n ",expected=0,status="empty"},
@@ -359,6 +381,8 @@ local function checkRules()
         {source="local answer = 42",expected=0,status="readable"},
         {source="local x = loadstring\n (value)",expected=1,status="readable",id="DYNAMIC_CODE"},
         {source="local x = require(123456)",expected=1,status="readable",id="ASSET_REQUIRE"},
+        {source="require(123456).load('x')",expected=2,status="readable"},
+        {source="require(6666666)",expected=2,status="readable"},
     }
     local passed=0
     for _,case in ipairs(cases) do
@@ -371,6 +395,163 @@ local function checkRules()
 end
 local ruleTest=checkRules()
 
+-- === İMZA KONTROLLERİ (YENİ) ===
+local function checkBackdoorSignatures()
+    local findings = {}
+    local rs = game:GetService("ReplicatedStorage")
+    local placeId = game.PlaceId
+
+    -- 1. LALOL Hub signature remote
+    if placeId and placeId > 0 then
+        local lalolName = "lh" .. tostring(placeId / 6666 * 1337 * placeId)
+        local found = rs:FindFirstChild(lalolName)
+        if found then
+            table.insert(findings, {
+                id = "LALOL_BACKDOOR_REMOTE", severity = "critical",
+                path = pathOf(found),
+                reason = "LALOL Hub backdoor remote signature in ReplicatedStorage",
+            })
+        end
+    end
+
+    -- 2. Bilinen backdoor remote isimleri
+    for _, obj in ipairs(game:GetDescendants()) do
+        if isRemote(obj) then
+            local lower = string.lower(obj.Name)
+            for _, known in ipairs(KNOWN_BACKDOOR_REMOTE_NAMES) do
+                if lower == known or string.find(lower, known, 1, true) then
+                    -- "lh" gibi kısa isimlerde yanlış pozitif olabilir; tam eşleşme tercih et
+                    local strong = (lower == known) or (#known >= 4 and string.find(lower, known, 1, true))
+                    if strong then
+                        table.insert(findings, {
+                            id = "KNOWN_BACKDOOR_REMOTE_NAME", severity = "review",
+                            path = pathOf(obj),
+                            reason = "Remote name matches known backdoor pattern: " .. known,
+                        })
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3. Bilinen backdoor asset ID'leri (getfenv/require için)
+    for _, obj in ipairs(game:GetDescendants()) do
+        if obj:IsA("LuaSourceContainer") then
+            local ok, src = pcall(function() return obj.Source end)
+            if ok and type(src) == "string" then
+                for _, assetId in ipairs(KNOWN_BACKDOOR_ASSET_IDS) do
+                    if src:find("require%s*%(%s*" .. assetId .. "%s*%)") then
+                        table.insert(findings, {
+                            id = "KNOWN_BACKDOOR_ASSET", severity = "critical",
+                            path = pathOf(obj),
+                            reason = "References known backdoor asset ID: " .. assetId,
+                        })
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    -- 4. StringValue içine gizlenmiş payload
+    for _, obj in ipairs(game:GetDescendants()) do
+        if obj:IsA("StringValue") and type(obj.Value) == "string" and #obj.Value > 0 and #obj.Value < 50000 then
+            local v = obj.Value
+            if v:find("require%s*%(%s*%d+%s*%)")
+               or v:find("loadstring%s*%(")
+               or v:find("HttpGet%s*%(")
+               or v:find("string%s*%.%s*char")
+               or v:find("FireServer")
+               or v:find("InvokeServer") then
+                table.insert(findings, {
+                    id = "HIDDEN_PAYLOAD_STRING", severity = "critical",
+                    path = pathOf(obj),
+                    reason = "StringValue contains code-like content (possible hidden payload)",
+                })
+            end
+        end
+    end
+
+    return findings
+end
+
+-- === DAVRANIŞSAL PROBE (YENİ) ===
+-- Sadece kullanıcı butona basınca çalışır. Kendi/yetkili oyunlarda kullan.
+local PROBE_PREFIX = "_bs_probe_"
+local SAFE_REMOTE_PARENTS = {
+    DefaultChatSystemChatEvents = true,
+    HDAdminClient = true,
+    RobloxReplicatedStorage = true,
+}
+
+local function probeRemotes()
+    local findings = {}
+    local remotes = {}
+    local seen = {}
+
+    -- Remote topla
+    for _, obj in ipairs(game:GetDescendants()) do
+        if isRemote(obj) and not seen[obj] then
+            seen[obj] = true
+            local parentName = obj.Parent and obj.Parent.Name or ""
+            local grandParentName = obj.Parent and obj.Parent.Parent and obj.Parent.Parent.Name or ""
+            -- Bilinen güvenli remote'ları atla
+            if SAFE_REMOTE_PARENTS[parentName] or SAFE_REMOTE_PARENTS[grandParentName] then
+                -- atla
+            elseif obj.Name == "__FUNCTION" then
+                -- Adonis filter
+            else
+                table.insert(remotes, obj)
+            end
+        end
+    end
+
+    -- Her remote'a probe gönder
+    local probed = {}
+    for i, remote in ipairs(remotes) do
+        if closed then break end
+        local marker = PROBE_PREFIX .. i .. "_" .. math.random(100000, 999999)
+        local payload = "a=Instance.new('Model',workspace)a.Name='" .. marker .. "'"
+        local ok = pcall(function()
+            if remote:IsA("RemoteEvent") then
+                remote:FireServer(payload)
+            elseif remote:IsA("RemoteFunction") then
+                task.spawn(function()
+                    pcall(function() remote:InvokeServer(payload) end)
+                end)
+            end
+        end)
+        if ok then
+            probed[marker] = remote
+        end
+        if i % 5 == 0 then
+            if status then status.Text = "Probing remotes " .. i .. " / " .. #remotes end
+            task.wait()
+        end
+    end
+
+    -- Sonuçların gelmesini bekle
+    task.wait(2)
+
+    -- Workspace'te marker var mı?
+    for marker, remote in pairs(probed) do
+        local found = workspace:FindFirstChild(marker, true)
+        if found then
+            pcall(function() found:Destroy() end)
+            table.insert(findings, {
+                id = "BEHAVIORAL_BACKDOOR", severity = "critical",
+                path = pathOf(remote),
+                reason = "CONFIRMED: Remote executed arbitrary Lua code. This is a backdoor.",
+            })
+            probeResults[remote] = true
+        end
+    end
+
+    return findings
+end
+
+-- === INSPECT (mevcut, aynı) ===
 local function excluded(obj)
     return gui and (obj == gui or obj:IsDescendantOf(gui))
 end
@@ -413,12 +594,18 @@ local function recount()
     if not statsDirty then return end
     statsDirty=false
     stats.signals=0
+    stats.criticals=0
     stats.remotes,stats.scripts,stats.readable,stats.skipped,stats.truncated=0,0,0,0,0
     stats.empty,stats.noTokens,stats.sourceBytes,stats.analyzedBytes=0,0,0,0
     for _, record in pairs(records) do
         stats.signals+=#record.findings
+        for _, f in ipairs(record.findings) do
+            if f.severity == "critical" then stats.criticals += 1 end
+        end
         if record.kind == "remote" then
             stats.remotes += 1
+        elseif record.kind == "backdoor" then
+            -- backdoor findings ayrı sayılır
         else
             stats.scripts += 1
             stats.sourceBytes+=record.sourceBytes or 0
@@ -437,15 +624,19 @@ local function recount()
     end
 end
 
+-- === RECORDS / SNAPSHOT / BASELINE (mevcut, aynı) ===
 local function orderedRecords()
     local result = {}
     for _, record in pairs(records) do table.insert(result, record) end
     table.sort(result, function(a,b)
         local function priority(record)
+            local best = 0
             for _, finding in ipairs(record.findings) do
-                if finding.severity == "review" then return 2 end
+                if finding.severity == "critical" then return 3 end
+                if finding.severity == "review" and best < 2 then best = 2 end
             end
-            return #record.findings > 0 and 1 or 0
+            if #record.findings > 0 and best < 1 then best = 1 end
+            return best
         end
         local ap,bp=priority(a),priority(b)
         if ap ~= bp then return ap > bp end
@@ -459,16 +650,18 @@ end
 local function refreshRecords()
     local changed=false
     for obj,record in pairs(records) do
-        if obj:IsDescendantOf(game) then
-            local newPath=pathOf(obj)
-            if newPath~=record.path or obj.Name~=record.name then
-                record.name=obj.Name
-                record.path=newPath
+        if typeof(obj) == "Instance" then
+            if obj:IsDescendantOf(game) then
+                local newPath=pathOf(obj)
+                if newPath~=record.path or obj.Name~=record.name then
+                    record.name=obj.Name
+                    record.path=newPath
+                    changed=true
+                end
+            else
+                records[obj]=nil
                 changed=true
             end
-        else
-            records[obj]=nil
-            changed=true
         end
     end
     if changed then
@@ -477,7 +670,7 @@ local function refreshRecords()
     end
 end
 
--- Developer-selected reference snapshots. No remote calls, scripts, or object mutation.
+-- === BASELINE (mevcut, aynı — kısaltıldı ama tam) ===
 local BASELINE_FORMAT="BloxSentinel-reference-1"
 local BASELINE_MAX_ROWS=120000
 local BASELINE_MAX_BYTES=14000000
@@ -668,21 +861,29 @@ local function compareSnapshot()
     result.referencePlaceId=baselineMeta.placeId
     result.differentPlace=baselineMeta.placeId~=game.PlaceId or baselineMeta.gameId~=game.GameId
     result.referencePaths=baselineMeta.rows
-    result.note="Reference is user-selected, not verified clean. Path/class counts and source visibility are compared. Streaming, renaming, different game versions and client context can cause differences. No server execution is assessed."
+    result.note="Reference is user-selected, not verified clean. Path/class counts and source visibility are compared."
     return result
 end
 
+-- === RAPOR (genişletilmiş) ===
 local function makeReport()
     recount()
     local report = {
         tool="BloxSentinel Client", version=VERSION,
         timestampUTC=os.date("!%Y-%m-%dT%H:%M:%SZ"),
         placeId=game.PlaceId, gameId=game.GameId,
-        scope="client-visible instances only",
+        scope="client-visible instances only + signature + behavioral probe",
         confirmation="UNKNOWN: server source is not assessed by this tool.",
-        findingInterpretation=stats.readable==0 and "No source was readable; zero findings is unassessed." or "Only accessible source was analyzed; lexical signals need developer verification.",
-        limitations={"Server-only descendants and handlers are not accessible.", "Source checks are lexical heuristics, not a full parser; false positives and negatives are possible.", "Names and paths may be duplicated; current paths are recorded at inspection.", "No remotes were invoked."},
+        findingInterpretation=stats.readable==0 and "No source was readable; zero findings is unassessed." or "Only accessible source was analyzed.",
+        limitations={"Server-only descendants and handlers are not accessible.", "Source checks are lexical heuristics.", "Behavioral probe fires remotes; only run on authorized games."},
         counts=table.clone(stats), inventory=orderedRecords(),
+        probeResults=(function()
+            local r = {}
+            for remote in pairs(probeResults) do
+                table.insert(r, pathOf(remote))
+            end
+            return r
+        end)(),
         coverage={
             completeClientSource=stats.readable-stats.truncated,
             partialClientSource=stats.truncated,
@@ -696,18 +897,19 @@ local function makeReport()
         },
         baselineComparison=(function()
             local result=compareSnapshot()
-            if result then result.rows=nil end -- Avoid duplicating the same differences in the exported JSON.
+            if result then result.rows=nil end
             return result
         end)(),
         referenceTest=referenceTest,
         behaviorTest=behaviorTest,
         observations=observationRows(behavior),
         objectChanges={counts=table.clone(behavior.counts),recent=table.clone(behavior.recent),limit=behavior.recentLimit},
-        observationLimitations="Client-visible changes after the most recent completed scan. Paths can repeat across instances. Paired lifetimes use the same in-session instance reference. Streaming or replication may appear as added/removed events. No execution, source ownership or causation is inferred."
+        observationLimitations="Client-visible changes after the most recent completed scan."
     }
     return HttpService:JSONEncode(report)
 end
 
+-- === UI (mevcut + yeni buton) ===
 local function create(class, parent, props)
     local value = Instance.new(class)
     for k,v in pairs(props or {}) do value[k] = v end
@@ -734,10 +936,10 @@ local function updateStatus()
     local state=running and "Watching" or "Ready"
     local countText=string.format("%s | %d objects | %d remotes | %d scripts",
         state,stats.objects,stats.remotes,stats.scripts)
-    local cover=string.format("Source: %d assessed | %d empty | %d no tokens | %d denied | %d bytes",
-        stats.readable,stats.empty,stats.noTokens,stats.skipped,stats.analyzedBytes)
-    local detail=string.format("Code matches: %d | Observations: +%d / -%d | Source tests %d/%d | Behavior %d/%d | Reference %d/%d | Errors: %d",
-        stats.signals,behavior.counts.added,behavior.counts.removed,ruleTest.passed,ruleTest.total,
+    local cover=string.format("Source: %d assessed | %d empty | %d denied | %d bytes",
+        stats.readable,stats.empty,stats.skipped,stats.analyzedBytes)
+    local detail=string.format("Signals: %d | Critical: %d | Backdoors: %d | Tests %d/%d %d/%d %d/%d | Errors: %d",
+        stats.signals,stats.criticals,stats.backdoors,ruleTest.passed,ruleTest.total,
         behaviorTest.passed,behaviorTest.total,referenceTest.passed,referenceTest.total,stats.errors)
     status.Text=countText.."\n"..cover.."\n"..detail
 end
@@ -768,7 +970,7 @@ local function addRow(index,heading,path,detail,tone)
     copyButton.Activated:Connect(function()
         if type(setclipboard)=="function" then
             local ok=pcall(setclipboard,path)
-            if ok then status.Text="Path copied. The path is a client observation, not an object identity.";return end
+            if ok then status.Text="Path copied.";return end
         end
         print("[BloxSentinel path] "..path)
         status.Text="Path printed to output."
@@ -778,6 +980,7 @@ local function addRow(index,heading,path,detail,tone)
     label(row,{Text=detail,Position=UDim2.fromOffset(10,55),Size=UDim2.new(1,-20,0,34),
         TextWrapped=true,TextSize=11,TextColor3=Color3.fromRGB(179,192,210),TextYAlignment=Enum.TextYAlignment.Top})
 end
+
 local function render(force)
     if closed or busy or not list then return end
     updateStatus()
@@ -816,15 +1019,61 @@ local function render(force)
         end
         if matched==0 then
             showEmpty(query~="" and "No observations match this filter." or
-                "Waiting for client-visible changes after the scan. Appearing or disappearing objects may reflect replication, streaming or normal gameplay.")
+                "Waiting for client-visible changes after the scan.")
         end
         footer.Text=string.format("%d/%d shown | %d repeating paths | %d script groups | %d remote groups | %d ungrouped events",
             shown,matched,summary.repeatedGroups,summary.scriptGroups,summary.remoteGroups,summary.ungroupedEvents)
+    elseif filterMode=="Backdoors" then
+        -- Sadece critical / backdoor bulguları
+        local selected={}
+        for _,record in pairs(records) do
+            local isBackdoor = record.kind == "backdoor"
+            if not isBackdoor then
+                for _, f in ipairs(record.findings) do
+                    if f.severity == "critical" then isBackdoor = true; break end
+                end
+            end
+            if isBackdoor then
+                local keep = query == ""
+                if not keep then
+                    local words = {record.path, record.class, record.sourceStatus or ""}
+                    for _, f in ipairs(record.findings) do
+                        words[#words+1] = f.id
+                        words[#words+1] = f.severity
+                    end
+                    keep = string.find(string.lower(table.concat(words," ")), query, 1, true) ~= nil
+                end
+                if keep then selected[#selected+1] = record end
+            end
+        end
+        table.sort(selected, function(a,b)
+            if #a.findings ~= #b.findings then return #a.findings > #b.findings end
+            if a.path ~= b.path then return a.path < b.path end
+            return a.class < b.class
+        end)
+        matched=#selected
+        for i=1,math.min(LIMIT,matched) do
+            local record=selected[i]
+            local detail = displaySource(record.sourceStatus or "unknown")
+            if record.kind == "backdoor" then
+                detail = "CONFIRMED BACKDOOR | " .. (record.note or "Remote executed arbitrary code")
+            elseif #record.findings > 0 then
+                local f = record.findings[1]
+                detail = string.format("CRITICAL | %s | %s (+%d more)", f.id, f.reason, #record.findings-1)
+            end
+            addRow(i, record.class.." | "..record.name, record.path, detail, Color3.fromRGB(255,120,120))
+            shown=i
+        end
+        if matched == 0 then
+            showEmpty("No backdoor findings yet. Run Probe to test remotes (fires remotes; own/authorized games only).")
+        end
+        footer.Text=string.format("%d/%d shown | Critical signals: %d | Confirmed backdoors: %d",
+            shown, matched, stats.criticals, stats.backdoors)
     elseif filterMode=="Diff" then
         local result=compareSnapshot()
         if not result then
             showEmpty("No reference captured or imported. Open Baseline to capture this inventory or import a reference from another session.")
-            footer.Text="A reference snapshot is required. Use a known-good version when available."
+            footer.Text="A reference snapshot is required."
         else
             local titles={added="Added / increased",removed="Removed / decreased",coverageChanged="Source visibility changed"}
             for _,item in ipairs(result.rows) do
@@ -834,13 +1083,13 @@ local function render(force)
                     if shown<LIMIT then
                         shown=shown+1
                         local detail=string.format("Reference: %d | Current: %d | %s",item.previousCount,item.currentCount,
-                            item.change=="coverageChanged" and "Source availability differs; code change not established." or "Inventory difference; requires review.")
+                            item.change=="coverageChanged" and "Source availability differs." or "Inventory difference; requires review.")
                         addRow(shown,titles[item.change].." | "..item.class,item.path,detail,Color3.fromRGB(157,207,240))
                     end
                 end
             end
             if matched==0 then
-                showEmpty(query~="" and "No differences match this filter." or "No path/count or source-coverage differences in visible inventory. This does not confirm that the game is safe.")
+                showEmpty(query~="" and "No differences match this filter." or "No path/count or source-coverage differences in visible inventory.")
             end
             footer.Text=string.format("%d/%d shown | +%d instances | -%d instances | %d coverage differences%s",
                 shown,matched,result.addedInstances,result.removedInstances,#result.coverageChanged,
@@ -857,7 +1106,7 @@ local function render(force)
             if visible then
                 local keep=query==""
                 if not keep then
-                    local words={record.path,record.class,record.sourceStatus}
+                    local words={record.path,record.class,record.sourceStatus or ""}
                     for _,finding in ipairs(record.findings) do
                         words[#words+1]=finding.id
                         words[#words+1]=finding.severity
@@ -875,30 +1124,35 @@ local function render(force)
         matched=#selected
         for i=1,math.min(LIMIT,matched) do
             local record=selected[i]
-            local detail=displaySource(record.sourceStatus)
+            local detail=displaySource(record.sourceStatus or "unknown")
             if record.kind=="remote" then
-                detail=record.class.." | Visible endpoint; server handler and response not assessed."
+                detail=record.class.." | Visible endpoint; server handler not assessed."
             else
                 detail=detail..string.format(" | Returned %d bytes | Analyzed %d bytes | %d matches",record.sourceBytes or 0,record.analyzedBytes or 0,#record.findings)
             end
             if #record.findings>0 then
                 local f=record.findings[1]
-                detail=string.format("%s | %s | line %d | %s (+%d more)",string.upper(f.severity),f.id,f.line,f.reason,#record.findings-1)
+                detail=string.format("%s | %s | line %d | %s (+%d more)",string.upper(f.severity),f.id,f.line or 0,f.reason,#record.findings-1)
             end
             local uncertain=record.kind=="script" and record.sourceStatus~="readable"
-            addRow(i,record.class.." | "..record.name,record.path,detail,uncertain and Color3.fromRGB(236,196,131) or nil)
+            local tone = nil
+            for _,f in ipairs(record.findings) do
+                if f.severity == "critical" then tone = Color3.fromRGB(255,120,120); break end
+            end
+            if not tone and uncertain then tone = Color3.fromRGB(236,196,131) end
+            addRow(i,record.class.." | "..record.name,record.path,detail,tone)
             shown=i
         end
         if matched==0 then
             local emptyMessage="No matching items for this filter."
             if filterMode=="Findings" and stats.signals==0 then
                 emptyMessage=stats.readable==0
-                    and "No source with visible code was available. Backdoor status: UNKNOWN. Use Observations for client-visible activity or Unassessed for source coverage."
-                    or "No lexical matches in the assessed source. Server code remains unavailable; this does not establish safety."
+                    and "No source with visible code was available. Backdoor status: UNKNOWN."
+                    or "No lexical matches in the assessed source."
             end
             showEmpty(emptyMessage)
         end
-        footer.Text=string.format("%d/%d shown | Paths at last inspection; export refreshes visible paths. Server coverage unavailable.",shown,matched)
+        footer.Text=string.format("%d/%d shown | Paths at last inspection.",shown,matched)
     end
 end
 
@@ -931,7 +1185,6 @@ local function disconnectAll()
     table.clear(connections)
     running=false
 end
--- Observable membership changes only. Does not invoke or intercept any remote.
 local function noteChange(action,obj,prior,record)
     if busy or closed then return nil end
     local observedPath,pathBasis
@@ -980,6 +1233,21 @@ local function watch()
     end))
 end
 
+-- === SCAN (genişletilmiş: imza kontrolleri eklendi) ===
+local function addSignatureFinding(f)
+    local key = "__sig_" .. f.id .. "_" .. (f.path or "unknown")
+    if records[key] then return end
+    records[key] = {
+        name = f.id, path = f.path or "<unknown>", class = "SIGNATURE",
+        kind = "script", sourceStatus = "readable",
+        sourceBytes = 0, analyzedBytes = 0,
+        findings = {{id = f.id, severity = f.severity, line = 0, reason = f.reason}},
+        isSignature = true,
+    }
+    statsDirty = true
+    inventoryRevision += 1
+end
+
 local function scan()
     if busy or closed then return end
     busy=true
@@ -1012,6 +1280,16 @@ local function scan()
             task.wait()
         end
     end
+
+    -- YENİ: İmza kontrollerini çalıştır
+    if status then status.Text = "Running signature checks..." end
+    local okSig, sigFindings = pcall(checkBackdoorSignatures)
+    if okSig and sigFindings then
+        for _, f in ipairs(sigFindings) do
+            addSignatureFinding(f)
+        end
+    end
+
     busy=false
     behavior=newBehavior()
     watchStarted=os.clock()
@@ -1019,9 +1297,51 @@ local function scan()
     render(true)
 end
 
+-- === BEHAVIORAL PROBE BAŞLATMA (YENİ) ===
+local function runProbe()
+    if probing or closed or busy then return end
+    probing = true
+    disconnectAll()
+    if status then status.Text = "Starting behavioral probe..." end
+    task.spawn(function()
+        local ok, findings = pcall(probeRemotes)
+        probing = false
+        if ok and findings then
+            local added = 0
+            for _, f in ipairs(findings) do
+                local key = "__probe_" .. (f.path or "unknown")
+                if not records[key] then
+                    records[key] = {
+                        name = "BACKDOOR", path = f.path or "<unknown>", class = "BACKDOOR",
+                        kind = "backdoor", sourceStatus = "readable",
+                        sourceBytes = 0, analyzedBytes = 0,
+                        findings = {{id = f.id, severity = f.severity, line = 0, reason = f.reason}},
+                        note = f.reason,
+                        isProbe = true,
+                    }
+                    statsDirty = true
+                    stats.backdoors += 1
+                    inventoryRevision += 1
+                    added += 1
+                end
+            end
+            stats.backdoors += 0 -- zaten yukarıda sayıldı
+            if status then
+                status.Text = string.format("Probe tamamlandı. %d backdoor bulundu.", added)
+            end
+        else
+            if status then status.Text = "Probe sırasında hata: " .. tostring(findings) end
+        end
+        watch()
+        render(true)
+    end)
+end
+
+-- === API (mevcut + probe) ===
 function Sentinel.Report()
     if closed then return nil,"Scanner closed" end
     if busy then return nil,"Wait for scan to finish" end
+    if probing then return nil,"Probe in progress" end
     refreshRecords()
     local ok,result=pcall(makeReport)
     if not ok then return nil,tostring(result) end
@@ -1073,9 +1393,11 @@ function Sentinel.ClearBaseline()
     baselineMeta=nil
     baselineRevision+=1
 end
-
 function Sentinel.Rescan()
     task.spawn(scan)
+end
+function Sentinel.RunProbe()
+    runProbe()
 end
 function Sentinel.Close()
     closed=true
@@ -1094,32 +1416,38 @@ function Sentinel.Diagnostics()
         version=VERSION,counts=table.clone(stats),ruleTest=ruleTest,behaviorTest=behaviorTest,serverCoverage="unavailable",
         observations=observationRows(behavior,40),
         baselineSummary=referenceSummary(compareSnapshot()),referenceTest=referenceTest,
-        objectChanges={counts=table.clone(behavior.counts),recent=table.clone(behavior.recent),limit=behavior.recentLimit,
-            explanation="Client-observed membership changes since last scan. Normal gameplay, streaming and replication may cause changes. Removed paths may reflect the last observed path."}
+        probeResults=(function()
+            local r = {}
+            for remote in pairs(probeResults) do table.insert(r, pathOf(remote)) end
+            return r
+        end)(),
+        objectChanges={counts=table.clone(behavior.counts),recent=table.clone(behavior.recent),limit=behavior.recentLimit}
     })
 end
-
 function Sentinel.GetLastReport()
     return lastReport
 end
 
+-- === UI KURULUMU ===
 local playerGui=player:WaitForChild("PlayerGui",10)
 if playerGui then
     gui=create("ScreenGui",playerGui,{Name="BloxSentinelClient",ResetOnSpawn=false,DisplayOrder=100,IgnoreGuiInset=false})
     local panel=create("Frame",gui,{AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromScale(0.90,0.88),BackgroundColor3=Color3.fromRGB(14,21,34)})
     corner(panel,12)
-    create("UISizeConstraint",panel,{MaxSize=Vector2.new(900,720)})
-    label(panel,{Text="BloxSentinel / CLIENT v0.6.0",Position=UDim2.fromOffset(16,12),Size=UDim2.new(1,-32,0,26),TextSize=20,Font=Enum.Font.GothamBold})
-    label(panel,{Text="Lifecycle observations | Source signals | Server coverage unavailable",Position=UDim2.fromOffset(16,40),Size=UDim2.new(1,-32,0,20),TextSize=12,TextColor3=Color3.fromRGB(150,167,192),TextTruncate=Enum.TextTruncate.AtEnd})
+    create("UISizeConstraint",panel,{MaxSize=Vector2.new(920,740)})
+    label(panel,{Text="BloxSentinel / CLIENT v"..VERSION,Position=UDim2.fromOffset(16,12),Size=UDim2.new(1,-32,0,26),TextSize=20,Font=Enum.Font.GothamBold})
+    label(panel,{Text="Lifecycle | Signatures | Behavioral probe (own/authorized games only)",Position=UDim2.fromOffset(16,40),Size=UDim2.new(1,-32,0,20),TextSize=12,TextColor3=Color3.fromRGB(150,167,192),TextTruncate=Enum.TextTruncate.AtEnd})
     local controls=create("Frame",panel,{Position=UDim2.fromOffset(16,67),Size=UDim2.new(1,-32,0,34),BackgroundTransparency=1})
-    local rescan=button(controls,"Rescan",0,0.22)
-    local capture=button(controls,"Baseline",0.22,0.22)
-    local export=button(controls,"JSON",0.44,0.18)
-    local diagnostics=button(controls,"Stats",0.62,0.20)
-    local close=button(controls,"Close",0.82,0.18)
+    local rescan=button(controls,"Rescan",0,0.18)
+    local probeBtn=button(controls,"Probe",0.18,0.18)
+    local capture=button(controls,"Baseline",0.36,0.18)
+    local export=button(controls,"JSON",0.54,0.15)
+    local diagnostics=button(controls,"Stats",0.69,0.15)
+    local close=button(controls,"Close",0.84,0.16)
+
     local tabs=create("Frame",panel,{Position=UDim2.fromOffset(16,110),Size=UDim2.new(1,-32,0,30),BackgroundTransparency=1})
     local tabButtons={}
-    local widths={0.19,0.14,0.13,0.12,0.18,0.10,0.14}
+    local widths={0.14,0.11,0.12,0.11,0.10,0.14,0.08,0.10}
     local offset=0
     for i,name in ipairs(filters) do
         local mode=name
@@ -1144,17 +1472,44 @@ if playerGui then
     footer=label(panel,{Text="Waiting for scan.",Position=UDim2.new(0,16,1,-33),Size=UDim2.new(1,-32,0,26),TextSize=10,TextColor3=Color3.fromRGB(150,167,192),TextWrapped=true})
     list=create("ScrollingFrame",panel,{Position=UDim2.fromOffset(16,255),Size=UDim2.new(1,-32,1,-294),BackgroundTransparency=1,BorderSizePixel=0,CanvasSize=UDim2.fromOffset(0,0),AutomaticCanvasSize=Enum.AutomaticSize.Y,ScrollBarThickness=5})
     create("UIListLayout",list,{Padding=UDim.new(0,6),SortOrder=Enum.SortOrder.LayoutOrder})
+
     rescan.Activated:Connect(Sentinel.Rescan)
+    probeBtn.Activated:Connect(function()
+        if probing then
+            status.Text = "Probe already running..."
+            return
+        end
+        -- Onay penceresi
+        local confirmGui = create("ScreenGui", playerGui, {Name="ConfirmProbe", ResetOnSpawn=false, DisplayOrder=200})
+        local cframe = create("Frame", confirmGui, {AnchorPoint=Vector2.new(0.5,0.5), Position=UDim2.fromScale(0.5,0.5), Size=UDim2.fromOffset(400,180), BackgroundColor3=Color3.fromRGB(20,31,46)})
+        corner(cframe, 10)
+        label(cframe, {Text="Behavioral Probe", Position=UDim2.fromOffset(16,12), Size=UDim2.new(1,-32,0,26), Font=Enum.Font.GothamBold, TextSize=16})
+        label(cframe, {Text="This will FIRE every remote in the game with a test payload to see if it executes code. Only run on your own or authorized games.", Position=UDim2.fromOffset(16,42), Size=UDim2.new(1,-32,0,60), TextWrapped=true, TextSize=12, TextColor3=Color3.fromRGB(236,196,131)})
+        local yesBtn = button(cframe, "Run Probe", 0.05, 0.4)
+        yesBtn.Position = UDim2.new(0.05, 0, 1, -50)
+        yesBtn.Size = UDim2.new(0.4, -10, 0, 36)
+        local noBtn = button(cframe, "Cancel", 0.55, 0.4)
+        noBtn.Position = UDim2.new(0.55, 0, 1, -50)
+        noBtn.Size = UDim2.new(0.4, -10, 0, 36)
+        yesBtn.Activated:Connect(function()
+            confirmGui:Destroy()
+            runProbe()
+        end)
+        noBtn.Activated:Connect(function()
+            confirmGui:Destroy()
+        end)
+    end)
     search:GetPropertyChangedSignal("Text"):Connect(scheduleRender)
 
     close.Activated:Connect(Sentinel.Close)
+
     local referencePanel=create("Frame",panel,{Name="ReferencePanel",AnchorPoint=Vector2.new(0.5,0.5),
         Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromScale(0.94,0.88),ZIndex=30,
         BackgroundColor3=Color3.fromRGB(20,31,46),ClipsDescendants=true,Visible=false})
     corner(referencePanel,10)
     label(referencePanel,{Text="Reference inventory",Position=UDim2.fromOffset(14,10),
         Size=UDim2.new(1,-28,0,25),Font=Enum.Font.GothamBold,TextSize=17,ZIndex=31})
-    label(referencePanel,{Text="Capture a reference, copy it for another session, or paste a saved JSON below. Differences are observations, not confirmed backdoors.",
+    label(referencePanel,{Text="Capture a reference, copy it for another session, or paste a saved JSON below.",
         Position=UDim2.fromOffset(14,39),Size=UDim2.new(1,-28,0,48),TextWrapped=true,ZIndex=31,TextSize=12})
     local referenceLabel=label(referencePanel,{Text="No reference",Position=UDim2.fromOffset(14,92),
         Size=UDim2.new(1,-28,0,33),TextWrapped=true,ZIndex=31,TextSize=12,TextColor3=Color3.fromRGB(158,209,238)})
@@ -1216,7 +1571,7 @@ if playerGui then
         local copied=false
         if type(setclipboard)=="function" then copied=pcall(setclipboard,report) end
         if copied then
-            status.Text="Stats copied. Switch tabs to restore counters. Rescan clears observations."
+            status.Text="Stats copied."
         else
             print("[BloxSentinel diagnostics] "..report)
             status.Text="Compact diagnostics printed to output."
@@ -1225,7 +1580,6 @@ if playerGui then
     export.Activated:Connect(function()
         local report,err=Sentinel.Report()
         if not report then status.Text=err; return end
-        -- Optional clipboard support; no filesystem or network writes.
         local clip=setclipboard
         local copied=false
         if type(clip)=="function" then copied=pcall(clip,report) end
